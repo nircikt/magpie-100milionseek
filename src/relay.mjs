@@ -169,7 +169,10 @@ function translateError(error) {
     } else {
       // 额度类 429：读上游 Retry-After 头（P2-2）；文案补宿主 credit+broke 命中词，
       // 让网关判 failCredit 立即透传，不再指数重试放大（P2-3）。
-      quotaExhausted = /quota|exceeded|limit_reached|free[-_ ]?models|daily/i.test(`${code} ${message}`);
+      // 与 retry 环 / usage 同口径（http.isQuotaExhaustedText）：先排除 rate/rpm/waf/session
+      // 等限流措辞，再认额度耗尽。否则单账号（无备用号）吃到「Rate limit exceeded」429
+      // 会被冠上「每日额度已耗尽（余额不足）」前缀 → 宿主 failCredit 误判额度耗尽（P1-4 第三处）。
+      quotaExhausted = isQuotaExhaustedText(`${code} ${message}`);
       const retryRaw = retryRawOf(
         bodyErr?.retry_after_s,
         bodyErr?.retry_after,
@@ -230,21 +233,6 @@ function isUpstreamBusy(error) {
   const code = String(error?.code ?? "");
   const message = String(error?.message ?? "");
   return error?.status === 503 && /upstream_busy|upstream_saturated/i.test(`${code} ${message}`);
-}
-
-/** 判定这次失败要不要进「等一等再打」的重试链（429 并发 / 503 过载）。 */
-function isTransient(error) {
-  return isSessionLimited(error) || isUpstreamBusy(error);
-}
-
-/** 从错误里读站点建议的等待秒数（retry-after 头 → body.retry_after_s → 兜底）。 */
-function suggestedWaitSec(error) {
-  const bodyErr = error?.body?.error ?? error?.body ?? {};
-  for (const v of [bodyErr?.retry_after_s, bodyErr?.retry_after, error?.retryAfterHeader]) {
-    const n = Number(v);
-    if (Number.isFinite(n) && n > 0) return n;
-  }
-  return isSessionLimited(error) ? 1 : 5;
 }
 
 /**
@@ -775,7 +763,7 @@ export function createFetch(getAuth, opts = {}) {
     if (baseBody && streamIdleMs > 0 && /text\/event-stream/i.test(res.headers.get("content-type") || "")) {
       baseBody = idleGuard(baseBody, streamIdleMs, slotToRelease ? () => slotToRelease() : undefined);
     }
-    const tapped = timing ? tapStream(baseBody, timing) : baseBody;
+    const tapped = timing ? tapStream(baseBody, timing, { path, status: res.status }) : baseBody;
     // maxHoldMs 兜底：非 SSE 弃读 / 看门狗关闭时，占槽也不超过请求自身的超时预算
     const outBody = slotToRelease ? releaseOnEnd(tapped, slotToRelease, CHAT_TIMEOUT_MS) : tapped;
     const out = new Response(outBody, { status: res.status, statusText: res.statusText, headers: outHeaders });

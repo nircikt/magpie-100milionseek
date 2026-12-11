@@ -490,3 +490,21 @@ test("P1-2b 额度耗尽 resetsAt 归一到次日 UTC 零点（不是 now+24h）
   const expectMidnight = Date.UTC(2026, 11, 12, 0, 0, 0);
   assert.equal(u.windows[0].resetsAt, expectMidnight, "重置时刻=次日 UTC 零点");
 });
+
+test("P1-4d translateError：单账号 Rate limit 429 不冠额度耗尽前缀（第三处口径统一）", async () => {
+  // 无备用号（fallbackKeys 缺省）→ 429 直接走 translateError，最常见的单账号路径
+  const rateFetch = _internal.createFetch(() => authBody(), {
+    fetchImpl: async () => jsonRes(429, { error: { message: "Rate limit exceeded", code: "rpm_limit_reached" } }),
+  });
+  const r = await rateFetch(chatUrl, { method: "POST", body: "{}" });
+  assert.equal(r.status, 429);
+  const j = await r.json();
+  assert.ok(!/额度已耗尽|余额不足/.test(j.error.message), "限流不得冠额度耗尽前缀（宿主会 failCredit 误判）");
+
+  const quotaFetch = _internal.createFetch(() => authBody(), {
+    fetchImpl: async () => jsonRes(429, { error: { message: "daily quota exceeded", code: "daily_quota_exceeded" } }),
+  });
+  const q = await quotaFetch(chatUrl, { method: "POST", body: "{}" });
+  const qj = await q.json();
+  assert.match(qj.error.message, /余额不足/, "真额度耗尽仍冠 broke 命中词让宿主 failCredit");
+});

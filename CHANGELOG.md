@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.5（2026-12-11）— 第五轮自检：额度口径第三处统一 + 死代码清理
+
+新角度逐行复核此前未深审的模块（pool/key-pool/cache/models/bulk-import/cli/timing/cache-key）与 relay 重试/故障转移环的槽位记账，96/96 测试绿 + CHECK PASS。
+
+- **translateError 额度口径漂移（P1-4 第三处）**：relay 重试环与 usage 已在 1.4.4 统一到 `isQuotaExhaustedText`，但 `translateError` 的 `quotaExhausted` 仍是收紧前的宽正则（`exceeded|limit_reached`，无 rate 排除）。**单账号（无备用号）吃到「Rate limit exceeded」429** 会直接走 translateError，被冠上「账号每日额度已耗尽（余额不足）」前缀 → 宿主 failCredit 误判额度耗尽、错误路由。改用同一守卫，三处口径彻底一致。
+- **死代码清理**：删 relay 里从未被调用的 `isTransient` / `suggestedWaitSec`。
+- **debug 计时观测修正**：成功流式响应的 `tapStream` 此前未传 meta，计时行恒显示 `/ 0`；改传 `{path, status}`，debugTiming 输出真实路径与状态码。
+- 复核无问题：cache TTL/LRU/singleflight、key-pool 健康排序/冷却兜底、pool 连接池探测、models 原型名守卫/judge 剔除/merge 优先级、bulk-import 全局抓取/去重/尾分隔符剥离、cli 原子写/时间戳备份/--reset 保留抖动号、relay 重试环各路径 dropSlot 无泄漏、timing/cache-key。
+- 回归测试 +1：单账号 Rate limit 429 不冠额度耗尽前缀 / 真额度耗尽仍冠 broke 命中词。
+
 ## 1.4.4（2026-12-11���— 第四轮自检：请求构造 + 弃读放槽 + 额度口径统一
 
 新角度逐行复核请求构造路径与宿主接线，95/95 测试绿 + CHECK PASS。
