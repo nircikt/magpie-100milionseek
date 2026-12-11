@@ -1,5 +1,130 @@
 # Changelog
 
+## 1.4.22（2026-12-12）— 第十九轮：一次性全量自检，18 条一次修完
+
+按用户要求「全面自检下还有没有 bug，一次性修完」：两条独立审计线（① 请求/额度/流式链路 ② CLI 与诊断面）
+各自全量扫描，**lead 逐条独立复现后才动手**（子代理结论一律不直接采信）。
+共修 **1×P1 + 7×P2 + 10×P3 = 18 条**；新增 `tests/round19.test.mjs` 22 例 + `tests/cli.test.mjs` 6 例，
+全套 **172/172**（上一版 144），`scripts/check.mjs` CHECK PASS，`git diff --check` 干净。
+
+### P1-8 导入 CLI 用开头的快照回写 → 校验窗口内宿主新写的账号被静默抹掉
+- 第 13 轮 P1-6 宣称「写前重读 merge」，实际只做了 tmp+rename 与时间戳备份，**重读从未落地**：
+  `readAuthFile` 在 L181，在线校验每把最长 20s（百把可达分钟级），写回时仍用 `{ ...authFile }`。
+- 实测（VM 真源码 + 校验期并发改盘）：旧版宿主新写的 `hms` 主账号被覆盖；
+  新版 `{hms.key:"hms-hostduringverify", hms.label:"host-added", hms#…:新导入键, other:保留}`，
+  且宿主窗口内写入的同键不会被重复写第二份。
+- 修复：写前 `readAuthFile(configPath)` 重读，按 reset 后的实际态算去重集合，`report.written` 报真实写入数。
+
+### P2-51 上游超时被当成宿主取消 → 5s 负缓存失效，故障期每次轮询都实打上游
+- `isAbort` 用消息子串 `includes("abort")` 兜底，undici 的超时文案正是
+  `The operation was aborted due to timeout` → 判成宿主取消 → 走「不写负缓存」分支。
+  这是第 18 轮 P2-46 加 abort 分支时暴露的回归。
+- 实测：旧 `{upstreamCalls:2, negativeCacheWorked:false, stats:{miss:2,error:2}}`、
+  `isAbort(TimeoutError)=true` → 新 `{upstreamCalls:1, negativeCacheWorked:true, stats:{hit:1,miss:1,error:1}}`、
+  `isAbort(TimeoutError)=false`。
+- 修复：`isAbort` 只认 `name==="AbortError"` 与 `code==="ABORT_ERR"`，删掉消息子串分支。
+
+### P2-52 宿主契约第三参 asked / printOnly 被丢 → 点「刷新」5 分钟内拿回旧值
+- `index.mjs` 的 usage 钩子只传 `{signal}`，`usage()` 也不看 `asked/printOnly`：
+  手动刷新与打印都命中 TTL 缓存 / 负缓存，零上游请求。
+- 实测：旧 `{calls:1, staleOnManualRefresh:true}`（used 恒 10）→ 新 `{calls:2, first:10, afterAsked:90}`；
+  负缓存同理：旧故障后 `asked:true` 仍返回错误 → 新 `{calls:2, windows[0].used:7}`。
+- 修复：钩子透传 `{signal, asked, printOnly}`；`usage()` 以 `force` 跳过 TTL、负缓存与锁内二次检查，
+  在途仍走 singleflight 合流，连点刷新不放大上游压力。
+
+### P2-58 200 但没有额度头被当成功缓存 → 一次降级响应摧毁 last-good
+- `quotaOf(res)==null` 时照样 `buildUsage(null)` 写缓存并刷新时刻：空窗口成为「最新成功值」，
+  之后上游真挂，stale 兜底捞回的是空壳（models 空目录纪律的孪生漏洞）。
+- 实测：旧 `{r1limit:100, r2windows:0, r3windows:0, lastGoodDestroyed:true}` →
+  新 `{r1limit:100, r2windows:1, r3windows:1, r3limit:100, lastGoodDestroyed:false}`。
+- 修复：无额度头一律走失败路径（有 stale 用 stale，否则 `usageError("上游未提供额度头","kept")`），绝不写成功缓存。
+
+### P2-59 singleflight 加入者继承首个调用方的取消（usage + models 孪生）
+- 并发加入者直接拿首个调用方的 promise：A 取消 → B 也拿到「已取消」，而 B 自己的 signal 根本没取消。
+- 实测：旧 `{upstreamCalls:1, Aerror:"已取消", Berror:"已取消", Bwindows:0}` →
+  新 `{upstreamCalls:2, Aerror:"已取消", Berror:null, Bwindows:1, coalesced:1}`。
+- 修复：取消结果打标记，公共包装层发现「自己没被取消却吃到取消」就用自己的 signal 强制重跑一次（只一次）。
+  标记只在**克隆体**上剥掉——就地 delete 会让先返回的调用方把共享对象上的标记抹掉，后一个加入者就看不见了。
+  `models` 同款：`result.aborted && !options.signal?.aborted` 时带 `__joinerRetry` 重入一次。
+
+### P2-60 Node 下 --proxy 静默直连（init.proxy 是 Bun 专有字段）
+- `apiFetch` 只设 `reqInit.proxy`，Node 的 undici fetch 不认它；插件仓库不装依赖，`undici` 也不在场，
+  于是 CLI 用系统 node 跑 `--proxy` 时**全部直连**，代理-only 网络里校验全失败且用户以为流量走代理。
+- 实测：旧 `{node:"24.21.0", targetHits:1, proxyHits:0, proxyIgnored:true}` →
+  新 `{targetHits:0, proxyHits:1, proxyIgnored:false}`；https 目标另测 CONNECT 隧道 `{connects:1}`。
+- 修复：真 fetch 路径上，有 undici 就翻成 `ProxyAgent` dispatcher；没有就用 `node:http/https` 兜底——
+  http 目标绝对形式转发、https 目标先 CONNECT 再 TLS，带代理鉴权与 abort 穿透。stub fetch 不受影响。
+
+### P2-61 短 Key 掩码等于没掩 + CLI 自造掩码绕过守卫
+- CLI 用 `key.slice(0,8)…key.slice(-4)`：12 位键露 10 位，重叠合并即可还原全键；
+  `maskKey` 的守卫 `length <= head+tail` 也只藏 2 位。
+- 实测：旧 `fullRevealed:[true,true]`（`hms-abc123`/`hms-abcd1234` 均被还原）→
+  新 CLI 报告 `{key:"**********"}` / `{key:"************"}`，`maskKey` 同口径。
+- 修复：CLI 两处改用 `maskKey`；守卫收紧为 `length <= head+tail+2`（至少藏 3 位）。
+
+### P2-62 跨实例清除被复活：B markSuccess 清掉的冷却，A 下一次 save 又写回来
+- 清除墓碑只记在本实例内存 `cleared` Map 里，磁盘合并只认自己的墓碑；
+  A 的 3s 内存缓存里还留着旧记录 → 整条复活，新实例读到还在冷却。
+- 实测：旧 `{afterBsuccess_diskEmpty:true, resurrected:true, freshInstanceCoolingX:true}` →
+  新 `{resurrected:false, freshInstanceCoolingX:false}`。
+- 修复：墓碑落盘共享（`<health>.cleared.json`，24h 过期），load/save 都先读墓碑并按 `at` 过滤内存与磁盘记录。
+
+### P3-53 usage 缓存对象按引用外泄 → 消费方就地写污染该账号后续所有读取
+- 浅 spread 只护住 `plan`，`windows` 数组与元素仍是缓存内同一引用。
+- 实测：旧 `{sameArrayRef:true, pollutedAfterMutation:true}` → 新 `{sameArrayRef:false, pollutedAfterMutation:false}`。
+- 修复：`cloneUsage()` 深拷 windows 后交出。
+
+### P3-54 并发闸按 providerId::limit 建键 → 改限额即分叉、双实例各建闸等于没闸
+- 实测：旧 `{peakUpstreamInflight:5, configuredNewLimit:4, exceeded:true}`、
+  双 provider `{total:8, peak:8, siteWideExceeded:true}` → 新 `{peak:4, exceeded:false}`、`{total:8, peak:4, siteWideExceeded:false}`。
+- 修复：闸键改为 `site::${BASE}`（同站点共享一把），限额变大时 `gate.setLimit(n)` 就地扩容，不新建闸。
+
+### P3-55 retry-after 裸 Number() 把 60s 兜底打成 1s 重试风暴
+- `Number(true)=1`、`Number([45])=45`；HTTP-date 形式的 `Retry-After` 被 `Number()` 打成 NaN。
+- 实测：旧 `true→"1"`、`[45]→"45"`、HTTP-date→NaN → 新 `true→"60"`（quota 兜底）、`[45]→"60"`、
+  HTTP-date→`"119.8"`（真实剩余秒数）；session 类 `true→"2"`。
+- 修复：`retryRawOf` 先定型（有限 number / 非空白数字串）再转换，字符串走 `Date.parse` 换算成秒。
+
+### P3-56 CR-only SSE 被空转看门狗误杀
+- `noteFrame` 只按 `\n` 切帧：上游用 `\r` 分行时 pending 永远找不到换行 → 帧数停在半路、
+  `stream_idle_timeout` 504 误杀健康流。
+- 实测：旧 LF `{frames:13, sawDone:true}` vs CR `{frames:7, sawDone:false, err:stream_idle_timeout/504}` →
+  新 LF/CRLF/CR 三种均 `{frames:13, sawDone:true, err:null}`。
+- 修复：切帧前把 `\r\n?` 归一为 `\n`，pending 超 64KiB 截断兜底。
+
+### P3-57 chat 200 + JSON 错误信封原样透传，还给坏 Key 记 success
+- 上游把 `session_expired` / 额度耗尽装在 HTTP 200 里时，relay 直接透传：宿主当成功、
+  健康账本记 success，坏 Key 不会被换掉。
+- 实测：旧 `{status:200, signIn:null, ledger:[["success","hms-veri"]]}` →
+  新 `{status:401, signIn:"expired", ledger:[]}`；额度类信封 → 429；正常 200 正文原样保留。
+- 修复：chat 的 JSON 响应先限量预读，识别错误信封后按 401/429/502 翻译（401 带 `signIn:"expired"`），
+  无信封则把读到的 body 原样包回，成功尾段统一改用预读后的响应。
+
+### P3-61 注入假时钟时 stale 窗口仍用真实 Date.now
+- `getStale` 用闭包 `now`，而 `usageStore.set` 不传 `at`（写真实时刻）→ 假时钟下 stale 判定口径分裂。
+- 实测：旧 `{fakeElapsedMin:31, staleWindowMin:30, r2limit:100, staleReturnedBeyondWindow:true}` →
+  新 `{r2error:"请求失败：upstream down", r2limit:null, staleReturnedBeyondWindow:false}`。
+- 修复：`getStale(key, nowMs)` 支持显式时钟，usage 五处调用与写入都传注入的 `now()`。
+
+### P3-63 全部 Key 校验失败仍退出 0
+- 实测：旧 `exit=0, written=0, statuses=invalid` → 新 `exit=1, written=0, report.failed=1`。
+- 修复：有输入、全无效、零写入 → `process.exitCode=1`；报告新增 `failed` 计数。退出码纪律不变（坏 JSON 1 / 未知选项 2 / 无输入 2）。
+
+### P3-64 doctor 硬编码 homedir，与池子/CLI 的路径派生链不一致
+- 池子认 `MAGPIE_AUTH_FILE`，doctor 只认 `~/.config`：同一台机器 doctor 报「登录态文件不存在」而池子实际读到 key。
+- 实测：旧 `exit=1` + `[bad] 登录态文件` + `[info] 账号池: 只有 1 个账号`（实际 2 把）→
+  新 `✓ 登录态：2 个 hms 账号` / `✓ 账号池：2 把全部健康`；0 条目另有独立文案「没有 hms 账号」。
+- 修复：`MAGPIE_AUTH_FILE → XDG_CONFIG_HOME → homedir` 同一派生链，健康账本同源。
+
+### P3-65 doctor 额度头裸 Number()：空头编成「0/0 全耗尽」、坏头编成「上游异常」
+- 实测：`{missing: Number→0/finite→true, numberOrNull→null}`、`{empty: 0→null}`、`{garbage: NaN/finite→false→null}`、`{valid:"42"→42}`。
+- 修复：三处改 `numberOrNull`；200 但无额度头单独走 `[info] 上游未提供额度头（x-quota-*）`，不再误诊。
+
+### P3-66 --provider 不校验形状、单横线值被当成合法值
+- 实测：旧 `--provider "Bad ID!"` → `exit=0` 且写出 `Bad ID!#…` 账号；`--provider -x` 被当值吞掉。
+  新：非法 provider（含空格/大写/单字符/超 41 位/首位横线）一律 `exit=2` 零写盘；单横线值 `exit=2`。
+- 修复：`parseArgs` 用 `PROVIDER_ID_RE` 校验，值守卫从 `startsWith("--")` 收紧为 `startsWith("-")`。
+
 ## 1.4.21（2026-12-12）— 第十八轮自检：取消穿透 / 观测隔离 / 目录数据完整性
 
 新角度专审「请求被取消或观测出错时，主链路会不会被带坏」+「上游/宿主给的坏数据会不会污染共享目录」。

@@ -25,7 +25,10 @@ export const abortError = (message = "已取消") =>
   Object.assign(new Error(message), { name: "AbortError" });
 
 export function isAbort(e) {
-  return e?.name === "AbortError" || e?.code === "ABORT_ERR" || String(e?.message ?? "").includes("aborted");
+  // 只认 name/code：undici 超时的文案是 "The operation was aborted due to timeout"，
+  // 按 message 子串判会把**上游超时**当成宿主取消 → usage 不写 5s 负缓存，
+  // 故障期每次 GUI 轮询都实打上游（P2-51，第 18 轮 abort 分支暴露的回归）。
+  return e?.name === "AbortError" || e?.code === "ABORT_ERR";
 }
 
 export function numberOrNull(value) {
@@ -106,7 +109,8 @@ export function redact(value) {
 /** 只保留前 6 后 4，用于账号显示名。 */
 export function maskKey(value, head = 6, tail = 4) {
   const s = String(value ?? "");
-  if (s.length <= head + tail) return "*".repeat(Math.max(4, s.length));
+  // 至少藏 3 位：head+tail 恰好等于总长时两段并集就是全键（12 位键藏 2 位也等于没藏）
+  if (s.length <= head + tail + 2) return "*".repeat(Math.max(4, s.length));
   return `${s.slice(0, head)}…${s.slice(-tail)}`;
 }
 
@@ -251,6 +255,129 @@ export async function readBodyLimited(response, cap = MAX_BODY_BYTES, signal) {
   return { text, truncated, readError };
 }
 
+// Node 的 undici fetch 不认 init.proxy（那是 Bun 专有字段）：CLI 用 node 跑时
+// --proxy 会静默直连，代理-only 网络里全部校验失败且用户以为流量走代理（P2-60）。
+const proxyAgents = new Map();
+let undiciMod;
+async function proxyDispatcherFor(proxy) {
+  if (typeof process !== "undefined" && process.versions?.bun) return null;
+  if (undiciMod === undefined) undiciMod = await import("undici").catch(() => null);
+  if (!undiciMod?.ProxyAgent) return null;
+  let agent = proxyAgents.get(proxy);
+  if (!agent) {
+    try {
+      agent = new undiciMod.ProxyAgent(proxy);
+      proxyAgents.set(proxy, agent);
+    } catch {
+      return null;
+    }
+  }
+  return agent;
+}
+
+// undici 不在场（插件仓库不装依赖，CLI 用系统 node 跑）时的兜底：直接用 node:http/https
+// 走代理。http 目标用绝对形式转发，https 目标先 CONNECT 建隧道再 TLS。
+// 绝不静默直连：宁可显式失败，也不能让 --proxy 变成一句空话（P2-60）。
+async function nodeProxyFetch(url, reqInit, proxy) {
+  const { request: httpReq } = await import("node:http");
+  const { request: httpsReq } = await import("node:https");
+  const { connect: tlsConnect } = await import("node:tls");
+  const { Readable } = await import("node:stream");
+  const target = new URL(String(url));
+  const px = new URL(proxy);
+  const proxyHost = px.hostname;
+  const proxyPort = Number(px.port) || (px.protocol === "https:" ? 443 : 80);
+  const isHttps = target.protocol === "https:";
+  const targetPort = Number(target.port) || (isHttps ? 443 : 80);
+  const method = reqInit.method || "GET";
+  const headers = { ...(reqInit.headers ?? {}) };
+  const proxyAuth = px.username
+    ? { "proxy-authorization": `Basic ${Buffer.from(`${decodeURIComponent(px.username)}:${decodeURIComponent(px.password)}`).toString("base64")}` }
+    : {};
+
+  const toResponse = (msg) => {
+    const h = new Headers();
+    for (const [k, v] of Object.entries(msg.headers ?? {})) {
+      if (Array.isArray(v)) for (const x of v) h.append(k, String(x));
+      else if (v != null) h.append(k, String(v));
+    }
+    const status = msg.statusCode ?? 0;
+    const noBody = status === 204 || status === 205 || status === 304;
+    return new Response(noBody ? null : Readable.toWeb(msg), {
+      status,
+      statusText: msg.statusMessage || "",
+      headers: h,
+    });
+  };
+
+  const send = (opts) =>
+    new Promise((resolve, reject) => {
+      const mod = isHttps ? httpsReq : httpReq;
+      const req = mod(opts, (msg) => resolve(toResponse(msg)));
+      req.on("error", reject);
+      const sig = reqInit.signal;
+      if (sig) {
+        if (sig.aborted) {
+          req.destroy();
+          reject(abortError());
+          return;
+        }
+        sig.addEventListener("abort", () => req.destroy(sig.reason ?? abortError()), { once: true });
+      }
+      if (reqInit.body != null) req.write(reqInit.body);
+      req.end();
+    });
+
+  if (!isHttps) {
+    return send({
+      host: proxyHost,
+      port: proxyPort,
+      method,
+      path: String(url),
+      headers: { ...headers, host: target.host, ...proxyAuth },
+    });
+  }
+
+  const socket = await new Promise((resolve, reject) => {
+    const creq = httpReq({
+      host: proxyHost,
+      port: proxyPort,
+      method: "CONNECT",
+      path: `${target.hostname}:${targetPort}`,
+      headers: { host: `${target.hostname}:${targetPort}`, ...proxyAuth },
+    });
+    creq.on("connect", (res, sock) => {
+      if (res.statusCode !== 200) {
+        sock.destroy();
+        reject(new ApiError(`代理 CONNECT 失败：HTTP ${res.statusCode}`, { status: 0 }));
+        return;
+      }
+      resolve(sock);
+    });
+    creq.on("error", reject);
+    const sig = reqInit.signal;
+    if (sig) {
+      if (sig.aborted) {
+        creq.destroy();
+        reject(abortError());
+        return;
+      }
+      sig.addEventListener("abort", () => creq.destroy(sig.reason ?? abortError()), { once: true });
+    }
+    creq.end();
+  });
+
+  return send({
+    host: target.hostname,
+    port: targetPort,
+    method,
+    path: `${target.pathname}${target.search}`,
+    headers,
+    agent: false,
+    createConnection: () => tlsConnect({ socket, servername: target.hostname }),
+  });
+}
+
 /** 小请求统一入口：带超时、限量读 body、统一错误、返回 headers 供配额读取。 */
 export async function apiFetch(url, init = {}) {
   const { timeoutMs = VERIFY_TIMEOUT_MS, signal, headers, method = "GET", body, fetchImpl, dispatcher, proxy } = init;
@@ -265,7 +392,13 @@ export async function apiFetch(url, init = {}) {
     if (dispatcher) reqInit.dispatcher = dispatcher;
     // proxy: false = Bun 强制直连（唯一可靠写法）；字符串 = 指定代理；不传 = 跟随环境变量。
     if (proxy === false || (typeof proxy === "string" && proxy)) reqInit.proxy = proxy;
-    response = await doFetch(url, reqInit);
+    // Node 走真 fetch 时把代理翻成 undici dispatcher；stub fetch 不受影响（P2-60）
+    if (!dispatcher && !fetchImpl && typeof proxy === "string" && proxy) {
+      const pd = await proxyDispatcherFor(proxy);
+      if (pd) reqInit.dispatcher = pd;
+      else if (!process.versions?.bun) response = await nodeProxyFetch(url, reqInit, proxy);
+    }
+    if (!response) response = await doFetch(url, reqInit);
   } catch (e) {
     if (isAbort(e) && signal?.aborted) throw abortError();
     throw new ApiError(`请求失败：${errorText(e)}`, { status: 0, cause: e });

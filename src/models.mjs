@@ -228,9 +228,9 @@ export async function cachedModelTable(options = {}) {
 
   const already = modelInflight.has(key);
   // coalesced 必须在 fn 外计：singleflight 只对首个调用者执行 fn（其余直接拿现有
-  // promise，fn 不跑），放 fn 里则首个���用者 already=false → 恒 0（假统计，与 usage 同款）。
+  // promise，fn 不跑），放 fn 里则首个调用者 already=false → 恒 0（假统计，与 usage 同款）。
   if (already) modelTableStats.coalesced += 1;
-  return singleflight(modelInflight, key, async () => {
+  const result = await singleflight(modelInflight, key, async () => {
     // 拿到锁后二次检查：排队期间别的请求可能已经填好了
     const again = modelStore.peek(key);
     if (again && again.age < ttlMs) {
@@ -280,6 +280,12 @@ export async function cachedModelTable(options = {}) {
     }
     return { table: null, cached: false, fellBack: true };
   });
+  // 并发加入者共享首个调用方的 promise：A 取消后 B 也拿到 aborted，而 B 自己的
+  // signal 没取消（P2-59，usage 同款）。用自己的 signal 重跑一次，只重跑一次。
+  if (result?.aborted && !options.signal?.aborted && !options.__joinerRetry) {
+    return cachedModelTable({ ...options, __joinerRetry: true });
+  }
+  return result;
 }
 
 /** 宿主 providerCfg.models 的 id 列表形态：magpie 实测是字符串（单选）或 id 数组（多选）。 */

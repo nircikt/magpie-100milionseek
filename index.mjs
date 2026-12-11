@@ -57,11 +57,17 @@ const sharedGates = (globalThis[Symbol.for("magpie-100milionseek.gates.v1")] ??=
 function sharedGateFor(providerId, limit) {
   const n = Math.trunc(Number(limit) || 0);
   if (n <= 0) return null;
-  const key = `${providerId}::${n}`;
+  // 按**站点**键控，不按 providerId/limit：站点饱和判定是出口级的（limit.mjs 头注释实测
+  // 「换 Key 无效」）。旧键 `${providerId}::${n}` 会①改 maxInflight 时分叉双闸（旧 loader
+  // 闭包持旧闸）②hms/hms2 双实例各建闸 → 站点在途 = 各闸之和，等于没闸（P3-54）。
+  const key = `site::${BASE}`;
   let gate = sharedGates.get(key);
   if (!gate) {
     gate = createGate(n);
     sharedGates.set(key, gate);
+  } else if (gate.stats && n > gate.stats.limit) {
+    // 上限变更走既有 setLimit 收敛，不新建；取较大值，避免后建实例把预算调小
+    gate.setLimit(n);
   }
   return gate;
 }
@@ -328,7 +334,12 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
     },
 
     async usage(getAuth, _provider, callOpts = {}) {
-      const base = await usageFor(getAuth)({ signal: callOpts?.signal });
+      // 契约第三参 {signal, printOnly, asked}：手动刷新必须实打上游（P2-52）
+      const base = await usageFor(getAuth)({
+        signal: callOpts?.signal,
+        asked: callOpts?.asked === true,
+        printOnly: callOpts?.printOnly === true,
+      });
       // 1.3.3：把账号池概览拼进 plan 文案（宿主只显示这一个字段），
       // 让用户一眼看到「18 把里还有几把能用」，而不用去翻 CLI。
       // 1.4.0：**不能就地改** base —— cache.mjs 缓存的是同一个对象，改一次就多挂一段

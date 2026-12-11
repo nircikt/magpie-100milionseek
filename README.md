@@ -179,7 +179,7 @@ node scripts/bench-keys.mjs --n 24 --inflight 0   # 等价 1.3.4（无闸）
 
 ## 批量导入：GUI 钩子 + CLI 双通道
 
-Magpie 宿主支持 `auth.import` / `importFrom` 私有钩子（契约速查 §P1.2，随版本漂移），插件已实现 GUI 批量粘贴（`authHook.import`：智能识别 hms- Key、去重、逐条校验）。所有账号登录态统一存在���平文件 `~/.config/magpie/plugin-auth.json`（Windows 为 `%USERPROFILE%\.config\magpie\plugin-auth.json`）：
+Magpie 宿主支持 `auth.import` / `importFrom` 私有钩子（契约速查 §P1.2，随版本漂移），插件已实现 GUI 批量粘贴（`authHook.import`：智能识别 hms- Key、去重、逐条校验）。所有账号登录态统一存在扁平文件 `~/.config/magpie/plugin-auth.json`（Windows 为 `%USERPROFILE%\.config\magpie\plugin-auth.json`）：
 
 ```jsonc
 {
@@ -299,7 +299,7 @@ bun cli/import-keys.mjs --dry-run keys.txt
         "usageTimeoutMs": 6000,       // 额度探测超时，必须比 Magpie UI 超时短
         "liveModelList": true,        // 在线刷新模型表
         "modelListTtlMs": 3600000,
-        "importMax": 200,             // GUI 批量粘贴（auth.import 钩子）解析��限；CLI 单列写 1000
+        "importMax": 200,             // GUI 批量粘贴（auth.import 钩子）解析上限；CLI 单列写 1000
         "keyLabel": "",               // 单 Key 登录默认备注
         "debugTiming": false,         // 打开后 stderr 打一行 [hms] 耗时（TTFB/总耗时）
         "proxy": "",                  // ""=跟环境变量；"direct"=强制直连；或 "http://127.0.0.1:7897"
@@ -361,7 +361,7 @@ CLI 导入同理：`bun cli/import-keys.mjs --direct keys.txt` 或 `--proxy http
   1 个号是 520M），响应头 `x-quota-limit / used / remaining / reset`。
 - 额度窗口按 Magpie 契约上报：`used` 是**百分比**（0–100），绝对用量走 `amount` + `limit`，`display` 直接显示剩余 token（如 `626,038 / 100,000,000 tokens · 99,373,962 tokens left`）。用量很小时会正确显示接近 0%（而不是把绝对数误当百分比显示成「剩余 0%」）。
 - 每账号并发上限 **5**；第 6 个请求站点返回 `429 session_limit_reached`，本插件标记退避。
-- 日额度耗尽 `429 daily_quota_exceeded`：���件内先换 Key 重发；全败才透出 429，错误体带「余额不足」措辞命中宿主 brokeWords，由 Magpie 自动切到下一个账号（1.4.2 起不再发宿主不认的 `x-magpie-failover` 死头）。额度卡片同时把该账号报成 `used:100%` 排队尾。
+- 日额度耗尽 `429 daily_quota_exceeded`：插件内先换 Key 重发；全败才透出 429，错误体带「余额不足」措辞命中宿主 brokeWords，由 Magpie 自动切到下一个账号（1.4.2 起不再发宿主不认的 `x-magpie-failover` 死头）。额度卡片同时把该账号报成 `used:100%` 排队尾。
 - `bun` 才能跑 Magpie 插件；CLI 用 `bun` 或 Node 20+ 均可（`node:test` 风格测试两者兼容）。
 
 ---

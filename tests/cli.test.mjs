@@ -10,7 +10,8 @@ import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import { parseCredentialBlob } from "../src/bulk-import.mjs";
 import { authBody, uidOf } from "../src/auth.mjs";
-import { PROVIDER, BASE } from "../src/config.mjs";
+import { PROVIDER, BASE, PROVIDER_ID_RE } from "../src/config.mjs";
+import { maskKey } from "../src/http.mjs";
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const CLI_PATH = path.join(ROOT, "cli", "import-keys.mjs");
@@ -39,6 +40,7 @@ async function runCli({
   configExists = true,
   readError = false,
   verify = async () => ({ ok: true }),
+  duringVerify = null,
 } = {}) {
   const writes = [];
   const logs = [];
@@ -89,8 +91,17 @@ async function runCli({
     else if (spec === "node:path") ns = { join: path.join, dirname: path.dirname, resolve: path.resolve };
     else if (spec === "node:crypto") ns = { createHash: crypto.createHash };
     else if (spec.endsWith("/bulk-import.mjs")) ns = { parseCredentialBlob };
-    else if (spec.endsWith("/auth.mjs")) ns = { verifyApiKey: verify, authBody, uidOf };
-    else if (spec.endsWith("/config.mjs")) ns = { PROVIDER, BASE };
+    else if (spec.endsWith("/auth.mjs")) ns = {
+      verifyApiKey: async (key, opts) => {
+        // lets a test mutate the fake config while verification is "in flight"
+        if (duringVerify) duringVerify(files);
+        return verify(key, opts);
+      },
+      authBody,
+      uidOf,
+    };
+    else if (spec.endsWith("/config.mjs")) ns = { PROVIDER, BASE, PROVIDER_ID_RE };
+    else if (spec.endsWith("/http.mjs")) ns = { maskKey };
     else throw new Error(`unexpected import ${spec}`);
     const names = Object.keys(ns);
     return new vm.SyntheticModule(
@@ -199,4 +210,82 @@ test("配置文件不存在时按空对象导入", async () => {
   assert.equal(res.exitCode, 0);
   const data = lastWriteJson(res);
   assert.equal(data.hms.key, NEW_KEY);
+});
+
+// ---- round 19 regressions: P1-8, P2-61, P3-63, P3-66 ----
+
+test("P1-8 host account written during verification survives the import", async () => {
+  const hostKey = "hms-" + "hostduringverify";
+  const res = await runCli({
+    args: ["--json"],
+    stdin: NEW_KEY,
+    configContent: JSON.stringify({ other: { type: "api", key: "fixture-other" } }),
+    duringVerify: (files) => {
+      const cur = JSON.parse(files.get(FAKE_CONFIG));
+      cur.hms = { type: "api", key: hostKey, label: "host-added" };
+      files.set(FAKE_CONFIG, JSON.stringify(cur));
+    },
+  });
+  assert.equal(res.exitCode, 0);
+  const data = lastWriteJson(res);
+  assert.equal(data.hms.key, hostKey, "host primary must not be clobbered");
+  assert.equal(data.hms.label, "host-added");
+  const slotKeys = Object.entries(data).filter(([k]) => k.startsWith("hms#")).map(([, v]) => v.key);
+  assert.ok(slotKeys.includes(NEW_KEY), "imported key must land in a slot");
+  assert.ok(data.other, "other provider must survive");
+});
+
+test("P1-8 key added by host during verification is not written twice", async () => {
+  const res = await runCli({
+    args: ["--json"],
+    stdin: NEW_KEY,
+    configContent: "{}",
+    duringVerify: (files) => {
+      files.set(FAKE_CONFIG, JSON.stringify({ hms: { type: "api", key: NEW_KEY } }));
+    },
+  });
+  assert.equal(res.exitCode, 0);
+  const data = lastWriteJson(res);
+  const all = Object.values(data).map((v) => v.key);
+  assert.equal(all.filter((k) => k === NEW_KEY).length, 1);
+});
+
+test("P3-63 all keys invalid exits 1 and writes nothing", async () => {
+  const res = await runCli({
+    args: ["--json"],
+    stdin: NEW_KEY,
+    verify: async () => ({ ok: false, reason: "invalid_api_key" }),
+  });
+  assert.equal(res.exitCode, 1);
+  assert.equal(res.writes.length, 0);
+  const report = JSON.parse(res.logs[res.logs.length - 1]);
+  assert.equal(report.written, 0);
+  assert.equal(report.failed, 1);
+});
+
+test("P3-66 invalid --provider is rejected with exit 2", async () => {
+  for (const bad of ["Bad ID!", "-lead", "a", "UPPER", "x".repeat(42)]) {
+    const res = await runCli({ args: ["--no-verify", "--provider", bad], stdin: NEW_KEY });
+    assert.equal(res.exitCode, 2, `provider=${bad}`);
+    assert.equal(res.writes.length, 0, `provider=${bad}`);
+  }
+});
+
+test("P3-66 single-dash option value is rejected", async () => {
+  const res = await runCli({ args: ["--no-verify", "--provider", "-x"], stdin: NEW_KEY });
+  assert.equal(res.exitCode, 2);
+  assert.equal(res.writes.length, 0);
+});
+
+test("P2-61 short keys are fully masked in the report", async () => {
+  const shortKey = "hms-" + "abcd1234";
+  const res = await runCli({
+    args: ["--json"],
+    stdin: shortKey,
+    verify: async () => ({ ok: false, reason: "invalid_api_key" }),
+  });
+  const report = JSON.parse(res.logs[res.logs.length - 1]);
+  const shown = report.results[0].key;
+  assert.ok(!shown.includes(shortKey), "full key must not appear");
+  assert.ok(/^\*+$/.test(shown), `expected full mask, got ${shown}`);
 });

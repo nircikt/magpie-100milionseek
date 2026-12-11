@@ -31,7 +31,8 @@ import { join, dirname, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { parseCredentialBlob } from "../src/bulk-import.mjs";
 import { verifyApiKey, authBody, uidOf } from "../src/auth.mjs";
-import { PROVIDER, BASE } from "../src/config.mjs";
+import { PROVIDER, BASE, PROVIDER_ID_RE } from "../src/config.mjs";
+import { maskKey } from "../src/http.mjs";
 
 const ARGS = process.argv.slice(2);
 
@@ -60,7 +61,7 @@ function parseArgs(args) {
     else if (a === "--provider" || a === "--config" || a === "--proxy") {
       const v = args[++i];
       // 值不能是另一个 flag：`--config --dry-run` 会把 "--dry-run" 当路径真写盘（P3）
-      if (!v || v.startsWith("--")) {
+      if (!v || v.startsWith("-")) {
         console.error(`选项 ${a} 需要一个值，收到「${v ?? "(空)"}」。`);
         process.exit(2);
       }
@@ -69,7 +70,7 @@ function parseArgs(args) {
       const name = a.slice(2, a.indexOf("="));
       const v = a.slice(a.indexOf("=") + 1);
       // 等号形式的值同样不能为空 / 不能是另一个 flag（与空格形式一致）
-      if (!v || !v.trim() || v.startsWith("--")) {
+      if (!v || !v.trim() || v.startsWith("-")) {
         console.error(`选项 --${name} 需要一个值，收到「${v || "(空)"}」。`);
         process.exit(2);
       }
@@ -78,6 +79,10 @@ function parseArgs(args) {
       console.error(`未知选项 ${a}。详见 --help。`);
       process.exit(2);
     } else out.files.push(a);
+  }
+  if (!PROVIDER_ID_RE.test(String(out.provider))) {
+    console.error(`--provider 非法：「${out.provider}」。只允许小写字母/数字/连字符，2-41 位，首位不能是连字符。`);
+    process.exit(2);
   }
   return out;
 }
@@ -210,7 +215,7 @@ async function main() {
         if (check.retryable && existingKeys.has(key)) {
           // 站点暂不可用 ≠ Key 坏了：保留现有条目，不删不判无效（P1-7）
           preserveKeys.add(key);
-          results.push({ key, status: "keep", reason: `上游暂不可用，保留���条目（${check.reason}）` });
+          results.push({ key, status: "keep", reason: `上游暂不可用，保留原条目（${check.reason}）` });
           continue;
         }
         results.push({ key, status: "invalid", reason: check.reason });
@@ -227,16 +232,20 @@ async function main() {
     provider,
     stats,
     results: results.map((r) => ({
-      key: `${r.key.slice(0, 8)}…${r.key.slice(-4)}`,
+      key: maskKey(r.key),
       status: r.status,
       reason: r.reason,
     })),
     written: 0,
+    failed: results.filter((r) => r.status === "invalid").length,
     dryRun: opt.dryRun,
   };
 
   if (!opt.dryRun && verified.length) {
-    const next = { ...authFile };
+    // 写前重读：在线校验每把最长 20s，百把可达分钟级；这段窗口里宿主并发写入的
+    // 账号，用开头的快照回写会被静默抹掉（P1-8：P1-6 宣称的「写前重读 merge」此前从未落地）。
+    const fresh = readAuthFile(configPath);
+    const next = { ...fresh };
     if (opt.reset) {
       for (const name of Object.keys(next)) {
         if (name !== provider && !name.startsWith(prefix)) continue;
@@ -245,9 +254,19 @@ async function main() {
         delete next[name];
       }
     }
+    // 窗口内新出现的同 provider Key 也要去重，否则会写出重复账号（按 reset 后的实际态算）
+    const freshKeys = new Set();
+    for (const [name, auth] of Object.entries(next)) {
+      if (name === provider || name.startsWith(prefix)) {
+        const k = auth?.key || auth?.apiKey;
+        if (typeof k === "string" && k) freshKeys.add(k.trim());
+      }
+    }
     // 第一个账号放 provider 主键，其余放 provider#slot；主键被占（含 --reset 保留的抖动号）则都走 slot
     const primaryFree = !next[provider];
-    verified.forEach((entry, idx) => {
+    const toWrite = verified.filter((e) => !freshKeys.has(e.apiKey));
+    let writtenCount = 0;
+    toWrite.forEach((entry, idx) => {
       const body = authBody(entry.apiKey, { label: entry.label });
       let name;
       if (primaryFree && idx === 0) name = provider;
@@ -256,6 +275,7 @@ async function main() {
         while (next[name = `${provider}#${slot}`]) slot = createHash("sha1").update(slot).digest("hex").slice(0, 6);
       }
       next[name] = body;
+      writtenCount += 1;
     });
 
     mkdirSync(dirname(configPath), { recursive: true });
@@ -272,8 +292,12 @@ async function main() {
     const tmp = `${configPath}.tmp-${process.pid}-${Date.now()}`;
     writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
     renameSync(tmp, configPath);
-    report.written = verified.length;
+    report.written = writtenCount;
   }
+
+  // 有输入、全部校验失败、零写入 → 非零退出，脚本调用方才能感知（P3-63）。
+  // 退出码纪律沿用第 13 轮：坏 JSON 1 / 未知选项 2 / 无输入 2 / 全无效 1。
+  if (!opt.dryRun && entries.length > 0 && verified.length === 0) process.exitCode = 1;
 
   if (opt.json) {
     console.log(JSON.stringify(report, null, 2));
@@ -284,7 +308,7 @@ async function main() {
   console.log(`结果：成功 ${results.filter((r) => r.status === "ok").length}，跳过 ${results.filter((r) => r.status === "skip").length}，无效 ${results.filter((r) => r.status === "invalid").length}`);
   for (const r of results) {
     const tag = { ok: "OK  ", skip: "SKIP", invalid: "BAD ", keep: "KEEP" }[r.status] || "????";
-    console.log(`  [${tag}] ${r.key.slice(0, 8)}…${r.key.slice(-4)}  ${r.reason}`);
+    console.log(`  [${tag}] ${maskKey(r.key)}  ${r.reason}`);
   }
   for (const e of errors) {
     if (e.line) console.log(`  [WARN] 第 ${e.line} 行：${e.reason}`);

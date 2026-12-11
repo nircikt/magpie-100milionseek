@@ -22,10 +22,14 @@ import net from "node:net";
 import { VERSION, BASE, DEFAULT_MODEL, JUDGE_MODEL } from "../src/config.mjs";
 import { createKeyPool } from "../src/key-pool.mjs";
 import { parseModelList, staticModelTable } from "../src/models.mjs";
+import { numberOrNull } from "../src/http.mjs";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const AUTH_FILE = join(homedir(), ".config", "magpie", "plugin-auth.json");
-const HEALTH_FILE = process.env.HMS_HEALTH_FILE || join(homedir(), ".config", "magpie", "100milionseek-health.json");
+// 登录态/账本路径与 key-pool、CLI 同一派生链：MAGPIE_AUTH_FILE → XDG_CONFIG_HOME → homedir。
+// 旧版硬编码 homedir，doctor 报「文件不存在」而池子实际读到 key，自相矛盾（P3-64）。
+const CONFIG_DIR = (process.env.XDG_CONFIG_HOME || "").trim() || join(homedir(), ".config");
+const AUTH_FILE = process.env.MAGPIE_AUTH_FILE || join(CONFIG_DIR, "magpie", "plugin-auth.json");
+const HEALTH_FILE = process.env.HMS_HEALTH_FILE || join(CONFIG_DIR, "magpie", "100milionseek-health.json");
 const TIMEOUT = 8_000;
 
 // ── 参数 ────────────────────────────────────────────────────────────────────
@@ -241,6 +245,8 @@ async function main() {
       say(`   · ${r.fp}… ${r.kind} 剩 ${left}（失败 ${r.fails} 次）`);
     }
     if (sum.rows.length > 8) say(`   · …另有 ${sum.rows.length - 8} 条`);
+  } else if (auth.entries.length === 0) {
+    info("账号池", "没有 hms 账号（登录态里没有条目）");
   } else {
     info("账号池", "只有 1 个账号，换号无意义（限流时只能等）");
   }
@@ -292,9 +298,11 @@ async function main() {
   const quotaOf = async (key) => {
     const res = await httpRequest(`${BASE}/models`, { headers: { authorization: `Bearer ${key}` } });
     const g = (n) => res.headers[n.toLowerCase()];
-    const used = Number(g("x-quota-used"));
-    const limit = Number(g("x-quota-limit"));
-    const remain = Number(g("x-quota-remaining"));
+    // 裸 Number() 会把空头编成 0（「0 / 0 全耗尽」假读数）、把坏头编成 NaN
+    // （HTTP 200 的正常上游被误诊「上游异常」）。与 auth.mjs 同口径走 numberOrNull（P3-65）。
+    const used = numberOrNull(g("x-quota-used"));
+    const limit = numberOrNull(g("x-quota-limit"));
+    const remain = numberOrNull(g("x-quota-remaining"));
     return { status: res.status, used, limit, remain, reset: g("x-quota-reset") };
   };
   if (firstKey) {
@@ -303,13 +311,16 @@ async function main() {
     for (const key of targets) {
       try {
         const q = await quotaOf(key);
-        if (q.status === 200 && Number.isFinite(q.remain)) {
+        if (q.status === 200 && q.remain != null) {
           okCount += 1;
-          const pct = q.limit ? ((q.used / q.limit) * 100).toFixed(2) : "?";
+          const pct = q.limit ? (((q.used ?? 0) / q.limit) * 100).toFixed(2) : "?";
           ok(
             ALL ? `额度 ${tail(key)}` : "额度",
-            `${Number(q.used).toLocaleString()} / ${Number(q.limit).toLocaleString()}（${pct}%）· 剩 ${Number(q.remain).toLocaleString()} · 重置 ${q.reset || "?"}`,
+            `${(q.used ?? 0).toLocaleString()} / ${(q.limit ?? 0).toLocaleString()}（${pct}%）· 剩 ${q.remain.toLocaleString()} · 重置 ${q.reset || "?"}`,
           );
+        } else if (q.status === 200) {
+          // 200 但没有额度头：既不是「0/0 全耗尽」也不是「上游异常」，如实说没给（P3-65）
+          info(ALL ? `额度 ${tail(key)}` : "额度", "HTTP 200 · 上游未提供额度头（x-quota-*）");
         } else {
           const hint =
             q.status === 401 ? "这个 Key 失效了，重新登录或从池子里移除"

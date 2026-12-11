@@ -37,11 +37,13 @@ export function createTtlCache(opts = {}) {
       if (!entry) return null;
       return { value: entry.value, at: entry.at, age: Math.max(0, now() - entry.at) };
     },
-    /** 只在 staleMs 窗口内返回旧值，用于上游失败兜底；staleMs=0 表示不开启。 */
-    getStale(key) {
+    /** 只在 staleMs 窗口内返回旧值，用于上游失败兜底；staleMs=0 表示不开启。
+     *  nowMs 让调用方传自己的时钟：注入假时钟时写入/比较必须同口径（P3-61）。 */
+    getStale(key, nowMs) {
       const entry = store.get(key);
       if (!entry) return null;
-      if (!staleMs || now() - entry.at > staleMs) return null;
+      const t = nowMs ?? now();
+      if (!staleMs || t - entry.at > staleMs) return null;
       return entry.value;
     },
     set(key, value, at) {

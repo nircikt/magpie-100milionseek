@@ -789,7 +789,7 @@ test("Key 池 summary：池外死号的冷却记录不得算进「池 N/N 可用
   const { createKeyPool } = _internal;
   const KA = "hms-aaa111bbb222";
   const KB = "hms-bbb222ccc333";
-  const K_OUT = "hms-out999dead88"; // 已被用户从账号库删除、但��本还留着 6h auth 冷却的旧号
+  const K_OUT = "hms-out999dead88"; // 已被用户从账号库删除、但账本还留着 6h auth 冷却的旧号
   const dir = mkdtempSync(join(tmpdir(), "hms-pool-summary-"));
   const authFile = join(dir, "auth.json");
   const healthFile = join(dir, "health.json");

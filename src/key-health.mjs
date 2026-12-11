@@ -65,6 +65,40 @@ export function createKeyHealth(opts = {}) {
   let stateAt = 0;
   // 成功清除墓碑：merge-on-save 不得把本实例刚 markSuccess 清掉的旧失败记录从磁盘复活
   const cleared = new Map(); // fp -> 清除时刻
+  // 清除墓碑必须跨实例共享：只记在本实例内存里时，实例 B markSuccess 清掉的冷却，
+  // 会被实例 A 的下一次 save 从磁盘/自己的旧内存整条复活（P2-62）。
+  const tombFile = `${file}.cleared.json`;
+  const TOMB_TTL_MS = 24 * 60 * 60_000;
+  const readTombs = () => {
+    try {
+      const raw = JSON.parse(readFileSync(tombFile, "utf8"));
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        for (const [fp, at] of Object.entries(raw)) {
+          const t = Number(at) || 0;
+          if (t > (cleared.get(fp) ?? 0)) cleared.set(fp, t);
+        }
+      }
+    } catch {
+      /* 没有墓碑文件 = 没有任何外部清除 */
+    }
+  };
+  const writeTombs = () => {
+    if (!persist) return;
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      const t = now();
+      const obj = {};
+      for (const [fp, at] of cleared) {
+        if (t - at > TOMB_TTL_MS) { cleared.delete(fp); continue; }
+        obj[fp] = at;
+      }
+      const tmp = `${tombFile}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      writeFileSync(tmp, JSON.stringify(obj), "utf8");
+      renameSync(tmp, tombFile);
+    } catch {
+      /* 墓碑写失败不影响请求链路 */
+    }
+  };
 
   const load = () => {
     // 3s 一次的软刷新：人工删掉/改写账本文件、或 doctor/CLI 另起进程写的状态，
@@ -72,12 +106,15 @@ export function createKeyHealth(opts = {}) {
     if (state && now() - stateAt < RELOAD_MS) return state;
     state = {};
     stateAt = now();
+    readTombs();
     try {
       const raw = JSON.parse(readFileSync(file, "utf8"));
       if (raw && typeof raw === "object" && !Array.isArray(raw)) {
         for (const [fp, rec] of Object.entries(raw)) {
           const until = toMs(rec?.until) ?? 0;
           if (until > now()) {
+            const c = cleared.get(fp);
+            if (c != null && c >= (Number(rec?.at) || 0)) continue;
             state[fp] = {
               until,
               kind: String(rec?.kind || "unknown"),
@@ -98,14 +135,20 @@ export function createKeyHealth(opts = {}) {
     try {
       mkdirSync(dirname(file), { recursive: true });
       // 写前重读磁盘并按指纹合并（until 取 max）：多实例/多进程并发写不再整份覆盖丢键（P2-14）
-      const merged = { ...load() };
+      readTombs();
+      const merged = {};
+      for (const [fp, rec] of Object.entries(load())) {
+        const c = cleared.get(fp);
+        if (c != null && c >= (Number(rec?.at) || 0)) continue; // 已被（任一实例）成功清除
+        merged[fp] = rec;
+      }
       try {
         const disk = JSON.parse(readFileSync(file, "utf8"));
         if (disk && typeof disk === "object" && !Array.isArray(disk)) {
           for (const [fp, rec] of Object.entries(disk)) {
             const until = toMs(rec?.until) ?? 0;
             if (until <= now()) continue;
-            // 本实��已成功清除、且磁盘记录是清除前的旧失败 → 不复活
+            // 本实例已成功清除、且磁盘记录是清除前的旧失败 → 不复活
             const clearAt = cleared.get(fp);
             if (clearAt != null && (Number(rec?.at) || 0) <= clearAt) continue;
             const cur = merged[fp];
@@ -200,6 +243,7 @@ export function createKeyHealth(opts = {}) {
       const fp = fingerprint(key);
       const s = load();
       cleared.set(fp, now());
+      writeTombs();
       if (s[fp]) {
         delete s[fp];
         save();

@@ -41,6 +41,7 @@ import {
   parseJson,
   readBodyLimited,
   ERROR_BODY_MAX_BYTES,
+  MAX_BODY_BYTES,
 } from "./http.mjs";
 import { createTiming, tapStream } from "./timing.mjs";
 import { getUpstreamDispatcher, ensureUpstreamDispatcher } from "./pool.mjs";
@@ -149,8 +150,21 @@ function translateError(error) {
   let quotaExhausted = false;
   const retryRawOf = (...values) => {
     for (const v of values) {
-      const n = Number(v);
+      // 先定型再转换：Number(true)=1 / Number([45])=45 会把 60s 兜底打成 1s 重试风暴（P3-55）
+      if (typeof v === "number") {
+        if (Number.isFinite(v) && v > 0) return v;
+        continue;
+      }
+      if (typeof v !== "string" || !v.trim()) continue;
+      const s = v.trim();
+      const n = Number(s);
       if (Number.isFinite(n) && n > 0) return n;
+      // RFC 9110 允许 HTTP-date 形式的 Retry-After，旧版 Number() 成 NaN 直接丢弃
+      const t = Date.parse(s);
+      if (Number.isFinite(t)) {
+        const secs = (t - Date.now()) / 1000;
+        if (secs > 0) return secs;
+      }
     }
     return 0;
   };
@@ -297,14 +311,17 @@ function idleGuard(body, idleMs, onIdle) {
   let pending = "";
   const noteFrame = (text) => {
     pending += text;
-    const cut = pending.lastIndexOf("\n");
+    // WHATWG SSE allows CRLF / bare CR / LF. Normalizing first keeps a CR-only
+    // healthy stream alive instead of being killed by the idle watchdog (P3-56).
+    const normalized = pending.replace(/\r\n?/g, "\n");
+    const cut = normalized.lastIndexOf("\n");
     if (cut < 0) {
       // 超长无换行（异常上游）：只留行首 16 字符够判 data: 前缀，防 pending 无界增长
-      if (pending.length > 65536) pending = pending.slice(0, 16);
+      pending = normalized.length > 65536 ? normalized.slice(0, 16) : normalized;
       return;
     }
-    const complete = pending.slice(0, cut).replace(/\r/g, "\n");
-    pending = pending.slice(cut + 1);
+    const complete = normalized.slice(0, cut);
+    pending = normalized.slice(cut + 1);
     if (/(^|\n)data:/.test(complete)) arm();
   };
   const idleError = () =>
@@ -734,6 +751,43 @@ export function createFetch(getAuth, opts = {}) {
     }
 
     // 成功：清掉这把 Key 的失败记录（成功即证明账号健康）
+    // 200 也可能是错误信封（auth/quota）：非 SSE 的 chat 响应限量 peek 一次。
+    // 旧版原样直通 → 宿主拿到「成功但无 choices」，不重试不换号无 signIn，
+    // 还给坏 Key 记 success（P3-57）。无错误信封则把读到的 body 原样包回。
+    let resOk = res;
+    const ctypeOk = String(res.headers?.get?.("content-type") || "");
+    if (
+      res.body && isChatRequest(url) &&
+      /json/i.test(ctypeOk) && !/text\/event-stream/i.test(ctypeOk)
+    ) {
+      const peek = await readBodyLimited(res, MAX_BODY_BYTES, signal);
+      if (peek.readError || peek.truncated) {
+        return translateError(new ApiError(
+          `上游响应体读取失败：${errorText(peek.readError ?? "body exceeds cap")}`,
+          { status: 0 },
+        ));
+      }
+      const parsed = parseJson(peek.text);
+      const env = Array.isArray(parsed) ? parsed.find((x) => x && typeof x === "object") : parsed;
+      const e = env?.error;
+      const msg = typeof e === "string" ? e : e?.message;
+      if (e && typeof msg === "string" && msg) {
+        const ecode = String((typeof e === "object" && e.code) || "");
+        const etext = `${ecode} ${msg}`;
+        const estatus = /invalid_api_key|missing_api_key|session_expired|unauthorized/i.test(etext) ? 401
+          : isQuotaExhaustedText(etext) ? 429 : 502;
+        const eerr = new ApiError(msg, {
+          status: estatus,
+          code: ecode,
+          type: (typeof e === "object" && e.type) || "",
+          body: parsed,
+        });
+        if (estatus === 401) eerr.signIn = "expired";
+        return translateError(eerr);
+      }
+      resOk = new Response(peek.text, { status: res.status, statusText: res.statusText, headers: res.headers });
+    }
+
     try {
       health?.markSuccess?.(currentKey);
     } catch {
@@ -760,14 +814,14 @@ export function createFetch(getAuth, opts = {}) {
     releaseSlot = null;
     // SSE 挂死兜底：空闲看门狗掐断后，releaseOnEnd 在 error 路径释放槽位（P2-10）；
     // onIdle 回调再兜一层「宿主弃读」——下游永不 pull/cancel 时也能放槽（release 幂等）。
-    let baseBody = res.body;
+    let baseBody = resOk.body;
     if (baseBody && streamIdleMs > 0 && /text\/event-stream/i.test(res.headers.get("content-type") || "")) {
       baseBody = idleGuard(baseBody, streamIdleMs, slotToRelease ? () => slotToRelease() : undefined);
     }
-    const tapped = timing ? tapStream(baseBody, timing, { path, status: res.status }) : baseBody;
+    const tapped = timing ? tapStream(baseBody, timing, { path, status: resOk.status }) : baseBody;
     // maxHoldMs 兜底：非 SSE 弃读 / 看门狗关闭时，占槽也不超过请求自身的超时预算
     const outBody = slotToRelease ? releaseOnEnd(tapped, slotToRelease, CHAT_TIMEOUT_MS) : tapped;
-    const out = new Response(outBody, { status: res.status, statusText: res.statusText, headers: outHeaders });
+    const out = new Response(outBody, { status: resOk.status, statusText: resOk.statusText, headers: outHeaders });
     // 只打点不等待：body 还没消费完，finish 由 tapStream 在流结束时输出总耗时
     return out;
   };

@@ -78,7 +78,7 @@ test("P1-4 createFetch：Rate limit exceeded 429 → rate 冷却（分钟级）�
   const snap = health.snapshot();
   assert.equal(snap.cooling, 1);
   assert.equal(snap.rows[0].kind, "rate", "RPM 类必须记 rate，不能记 quota 锁到次日");
-  assert.ok(snap.rows[0].secondsLeft <= 120, "rate 冷却应��分钟级");
+  assert.ok(snap.rows[0].secondsLeft <= 120, "rate 冷却应为分钟级");
 });
 
 test("P1-4 createFetch：daily_quota_exceeded 429 → quota 冷却", async () => {
@@ -169,7 +169,7 @@ test("P2-8 markFellBack：打上 magpie.fellBack symbol", () => {
   assert.equal(t[Symbol.for("magpie.fellBack")], true);
 });
 
-// P2-14：账本 merge-on-save 不丢键；markSuccess ��被磁盘旧记录复活
+// P2-14：账本 merge-on-save 不丢键；markSuccess 不被磁盘旧记录复活
 test("P2-14 key-health：并发写合并保键 + 成功清除不复活", () => {
   const dir = mkdtempSync(join(tmpdir(), "hms-merge-"));
   const file = join(dir, "h.json");
@@ -456,7 +456,7 @@ test("P2-10d releaseOnEnd maxHoldMs：非 SSE 弃读到点强制放槽", async (
   assert.equal(released, true, "maxHoldMs 到点强制放槽");
 });
 
-test("P1-4b usage 429 限流文案不再误判日额度耗尽（与 relay 同口径���", async () => {
+test("P1-4b usage 429 限流文案不再误判日额度耗尽（与 relay 同口径）", async () => {
   resetUsageCache();
   const usage = createUsage(() => authBody(), {
     fetchImpl: async () => jsonRes(429, { error: { message: "Rate limit exceeded", code: "rpm_limit_reached" } }),
