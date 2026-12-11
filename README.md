@@ -177,9 +177,9 @@ node scripts/bench-keys.mjs --n 24 --inflight 0   # 等价 1.3.4（无闸）
 
 ---
 
-## 原理：为什么批量导入是独立 CLI
+## 批量导入：GUI 钩子 + CLI 双通道
 
-Magpie 的 auth hook **没有** `import` 字段，宿主不会调用它做批量登录。所有账号登录态统一存在扁平文件 `~/.config/magpie/plugin-auth.json`（Windows 为 `%USERPROFILE%\.config\magpie\plugin-auth.json`）：
+Magpie 宿主支持 `auth.import` / `importFrom` 私有钩子（契约速查 §P1.2，随版本漂移），插件已实现 GUI 批量粘贴（`authHook.import`：智能识别 hms- Key、去重、逐条校验）。所有账号登录态统一存在���平文件 `~/.config/magpie/plugin-auth.json`（Windows 为 `%USERPROFILE%\.config\magpie\plugin-auth.json`）：
 
 ```jsonc
 {
@@ -189,9 +189,9 @@ Magpie 的 auth hook **没有** `import` 字段，宿主不会调用它做批量
 }
 ```
 
-本插件的做法：
-1. **插件本体**（`index.mjs`）负责单个 Key 登录、聊天转发、额度显示 —— 用 `magpie plugin add` 安装。
-2. **批量导入 CLI**（`cli/import-keys.mjs`）直接把多个 Key 写进上面的文件 —— 绕过宿主没有批量 hook 的限制，这是本插件「批量导入账号」的真正实现。
+本插件提供两条批量通道：
+1. **GUI 批量粘贴**（`index.mjs` 的 `authHook.import`）：在 Magpie 里粘贴一段含多个 hms- Key 的文本，宿主逐条 save 进上面的文件。插件本体同时负责单 Key 登录、聊天转发、额度显示 —— 用 `magpie plugin add` 安装。
+2. **批量导入 CLI**（`cli/import-keys.mjs`）：直接把多个 Key 写进上面的文件 —— 适合无 GUI / 脚本化大批量导入，或不带 import 钩子的旧宿主；这是「批量导入账号」的另一条更快通道。
 
 账号按 Key 指纹派生稳定 slot（`hms#<6位>`），重复导入同一把 Key 会跳过而不是产生重复账号。
 

@@ -65,5 +65,12 @@ walk(join(ROOT, "src"));
 walk(join(ROOT, "cli"));
 ok(!/[A-Za-z]:\\Users\\/.test(readFileSync(join(ROOT, "index.mjs"), "utf8")), "index.mjs 无本机路径");
 
+console.log("[6] 文档一致性：不得否认宿主 import 钩子（契约 §P1.2 真实存在，1.4.6/1.4.7 纠偏）");
+// 只扫活文档与源码头注释；CHANGELOG/AUDIT 的历史记录里出现该措辞是正确的，不扫。
+const denialRe = /没有[^。\n]{0,8}import|无 import 字段|宿主无 import|不会调用它做批量/;
+for (const f of ["README.md", "index.mjs", join("cli", "import-keys.mjs")]) {
+  ok(!denialRe.test(readFileSync(join(ROOT, f), "utf8")), `${f} 不误称宿主无 import 钩子`);
+}
+
 console.log(fails === 0 ? "\nCHECK PASS" : `\nCHECK FAIL（${fails} 项）`);
 process.exit(fails === 0 ? 0 : 1);

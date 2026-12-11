@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.7（2026-12-11）— 第七轮自检：README 散文 import 纠偏补全 + check 防回归守卫
+
+新角度复核 check.mjs 假绿风险、key-health 冷却语义、scripts 本机路径泄漏、loadtest 鉴权（实测），97/97 测试绿 + CHECK PASS。
+
+- **README 散文 import 否认残留（1.4.6 纠偏补全）**：1.4.6 只改了 README options 表注释（:302），但「原理：为什么批量导入是独立 CLI」整节散文（:182/:194）仍写「Magpie 的 auth hook **没有** import 字段，宿主不会调用它」「绕过宿主没有批量 hook 的限制」——与契约 §P1.2 不符，且第一轮审计 :74 早已标记此矛盾却一直没修。整节重写为「批量导入：GUI 钩子 + CLI 双通道」，如实描述宿主支持 auth.import/importFrom、插件已实现 GUI 批量粘贴、CLI 是适合无 GUI/脚本化/旧宿主的另一条更快通道。
+- **check.mjs 新增 §6 文档一致性守卫**：扫 README.md/index.mjs/cli 头注释，断言不再出现否认 import 钩子的措辞（`没有…import`/`无 import 字段`/`宿主无 import`/`不会调用它做批量`）。CHANGELOG/AUDIT 历史记录不扫（那里出现该措辞是正确的）。锁住 1.4.6/1.4.7 这类文档漂移，防止复发。
+- 复核无问题（含实测反证）：key-health `COOLDOWN_MS.quota:0` 是哨兵值，`resolveUntil` 按 reset_at/次日零点算冷却、绝不拿 0 当时长；check.mjs §1-4 import 真实源码做真值断言（非假绿）；scripts 无 `C:\Users\` 硬编码（loadtest 用 127.0.0.1+端口参数、doctor/cli 用 homedir()）；**loadtest-gateway 不带 Authorization 实测仍 200**——网关信任 loopback，脚本未坏（先实测再下结论，不臆造）。
+
 ## 1.4.6（2026-12-11）— 第六轮自检：import 钩子文档纠偏 + 契约回归测试
 
 新角度复核 config 常量/正则一致性、relay opts 解析、index readOptions 与 import 钩子，对照技能契约速查核实，97/97 测试绿 + CHECK PASS。
