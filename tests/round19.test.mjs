@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -308,20 +309,47 @@ test('P2-61 maskKey hides at least three characters', () => {
   assert.ok(long.length - (masked.length - 1) >= 3);
 });
 
-// ---- P2-60 (B5): --proxy is honoured on Node without undici
-test('P2-60 apiFetch routes http traffic through the proxy on Node', async () => {
-  let targetHits = 0, proxyHits = 0;
+// ---- P2-60 (B5): --proxy is honoured on Node, with or without undici present
+// The target host is deliberately unresolvable: any success proves the traffic
+// went through the proxy. undici's ProxyAgent always CONNECT-tunnels (even for
+// http origins), the node:http fallback uses absolute-form forwarding, so the
+// fixture proxy speaks both.
+test('P2-60 apiFetch routes traffic through the proxy on Node', async () => {
+  let targetHits = 0, connects = 0, forwards = 0;
+  const HOST = 'hms-proxy-fixture.invalid';
   const target = http.createServer((_req, res) => { targetHits++; res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"from":"target"}'); });
-  const proxy = http.createServer((req, res) => { proxyHits++; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ from: 'proxy', saw: req.url })); });
+  const proxy = http.createServer((req, res) => {
+    forwards++;
+    const u = new URL(req.url);
+    const up = http.request({ host: '127.0.0.1', port: target.address().port, path: u.pathname + u.search, method: req.method, headers: { host: u.host } }, (r) => {
+      res.writeHead(r.statusCode, r.headers);
+      r.pipe(res);
+    });
+    up.on('error', () => { res.writeHead(502); res.end(); });
+    req.pipe(up);
+  });
+  proxy.on('connect', (req, socket) => {
+    connects++;
+    const up = net.connect(target.address().port, '127.0.0.1', () => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      up.pipe(socket);
+      socket.pipe(up);
+    });
+    up.on('error', () => socket.destroy());
+    socket.on('error', () => up.destroy());
+  });
   await new Promise((r) => target.listen(0, '127.0.0.1', r));
   await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
   try {
     const tport = target.address().port, pport = proxy.address().port;
-    const out = await apiFetch(`http://127.0.0.1:${tport}/v1/models`, { proxy: `http://127.0.0.1:${pport}`, timeoutMs: 4000 });
-    assert.equal(proxyHits, 1, 'the proxy must see the request');
-    assert.equal(targetHits, 0, 'the target must not be contacted directly');
-    assert.equal(out.data.from, 'proxy');
-    assert.ok(String(out.data.saw).startsWith('http://'), 'forward proxy needs the absolute form');
+    const url = `http://${HOST}:${tport}/v1/models`;
+    // control: without the proxy the unresolvable host must fail
+    await assert.rejects(apiFetch(url, { timeoutMs: 4000 }));
+    assert.equal(targetHits, 0);
+    const out = await apiFetch(url, { proxy: `http://127.0.0.1:${pport}`, timeoutMs: 4000 });
+    assert.equal(connects + forwards, 1, 'the proxy must see the request exactly once');
+    assert.equal(targetHits, 1);
+    assert.equal(out.data.from, 'target');
   } finally { target.close(); proxy.close(); }
 });
 
