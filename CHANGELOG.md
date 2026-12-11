@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.15（2026-12-12）— 第十三轮发布复核补充
+
+- 修正 package.json 的 test 命令与 README：CLI VM 回归需 `--experimental-vm-modules`，默认测试入口现在带 flag；漏 flag 时测试给出明确纠正命令。README 用例数更新为 114。
+- doctor 响应流补 `error` 收尾，与 end/close 共用一次性 settle，避免响应错误成为未处理事件。
+- 全量测试 114/114 + CHECK PASS。
+
 ## 1.4.14（2026-12-12）— 第十三轮自检：CLI 批量导入四项数据安全隐患 + doctor 探针永久挂死
 
 新角度审计 CLI 通道（cli/import-keys.mjs）与 scripts/doctor.mjs HTTP 探针，子代理只读审计发现、主会话逐行复核确认，5 个真实缺陷全部修复。

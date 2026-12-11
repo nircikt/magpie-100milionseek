@@ -369,12 +369,13 @@ CLI 导入同理：`bun cli/import-keys.mjs --direct keys.txt` 或 `--proxy http
 ## 测试
 
 ```bash
-bun test tests/*.test.mjs
-# 或
-node --test tests/*.test.mjs
+node --experimental-vm-modules --test tests/*.test.mjs
+# 或 npm test（已包含 VM 模块 flag）
 ```
 
-**61 个用例**：`tests/plugin.test.mjs` 覆盖导出形态、config 装配、智能识别/去重/截断、脱敏、登录态结构、
+CLI 回归使用 Node 的 `vm.SourceTextModule` 执行真实源码并隔离文件系统，需带 `--experimental-vm-modules`；完整测试套件请用上述 Node 命令。
+
+**114 个用例**：`tests/plugin.test.mjs` 覆盖导出形态、config 装配、智能识别/去重/截断、脱敏、登录态结构、
 转发分档（401/429/503/成功透传）、配额窗口、模型表合并与 judge 过滤、上游元数据映射、429 并发重试、
 429 插件内换 Key、503 重试与换 Key、账号健康账本（冷却排序/持久化/到期失效/不同 kind 时长/成功清除/
 不落明文）、doctor 自检脚本、options 收口；`tests/limits.test.mjs`（1.4.0 新增）覆盖**并发闸**

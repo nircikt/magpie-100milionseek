@@ -15,6 +15,13 @@ import { PROVIDER, BASE } from "../src/config.mjs";
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const CLI_PATH = path.join(ROOT, "cli", "import-keys.mjs");
 const SOURCE = fs.readFileSync(CLI_PATH, "utf8");
+// 漏 flag 时 vm.SourceTextModule 是 undefined，报错会是一句莫名其妙的
+// 「is not a constructor」——这里给出可执行的纠正命令，而不是让人猜。
+if (typeof vm.SourceTextModule !== "function") {
+  throw new Error(
+    "tests/cli.test.mjs 需要 VM 模块：请用 node --experimental-vm-modules --test tests/cli.test.mjs（npm test 已带上该 flag）",
+  );
+}
 // 只把底部 main().catch 挂到 globalThis.__cliDone，方便测试等待异步主流程结束；
 // 其余源码逐字执行。process.exit 用哨兵中断，catch 里重新抛出以免被吞成 exitCode=1。
 const PATCHED = SOURCE.replace(

@@ -109,6 +109,7 @@ export function httpRequest(url, { method = "GET", headers = {}, body, timeoutMs
     };
     const chunks = [];
     res.on("data", (c) => chunks.push(c));
+    res.on("error", (err) => settle(() => reject(new Error(`响应在 body 完成前出错：${err.message}`))));
     res.on("end", () => settle(() => resolve(finish(res.statusCode, Buffer.concat(chunks).toString("utf8"), rawHeadersOf(res)))));
     // P2-18：end 之前先到 close = 上游半关闭/截断（content-length 未读满）。
     // 旧版只监听 end → Promise 永久挂死，整条 doctor 命令卡住（实测半关闭变体）。
