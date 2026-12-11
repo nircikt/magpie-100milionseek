@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.4.17（2026-12-12）— 第十五轮自检：配置收口 + 宿主契约 + 模型目录
+
+新角度审 index.mjs 的 options/工具钩子契约、src/models.mjs 的目录合并与冻结对象，复验 http.mjs / auth.mjs / relay.mjs 后半段 / limit.mjs / timing.mjs。修复 1 个 P2 + 6 个 P3。
+
+### P2-28 `options: null` 让整个供应商不加载
+- `HundredMillionSeekPlugin(input, options)` 只有 `options = {}` 默认值，`null` 不走默认 → `readOptions(null)` 读 `raw.providerId` 抛 `TypeError: Cannot read properties of null`，工厂 promise reject，宿主拿不到 config/auth/provider 三个 hook。
+- 修复：`readOptions` 先把 `null`/数组/标量归一成 `{}`；回归断言 `readOptions(null|42|"x"|[])` 与默认值深相等，且 `HundredMillionSeekPlugin({}, null)` 不再 reject。
+
+### P3-29 providerId 大小写归一顺序反了
+- 先跑 `PROVIDER_ID_RE`（只许小写）再 `toLowerCase()` → `"HMS2"` / `"Hms-Free"` 校验失败 → 静默回退默认 id，用户配的 provider id 完全不生效。
+- 修复：先 trim+toLowerCase 再校验。实测 `"HMS2" → "hms2"`、`" Hms-Free " → "hms-free"`。
+
+### P3-30 proxy `"DIRECT"` 被当成代理 URL
+- 只认精确小写 `"direct"`；大写/混合大小写原样写进 `reqInit.proxy`，Bun 下全量请求走非法代理。
+- 修复：trim 后忽略大小写比较；代理 URL 原样保留（不改大小写）。
+
+### P3-31 布尔选项三套口径
+- `liveModelList`/`keyFailover` 用 `!== false`、`debugTiming` 用 `=== true` → `"false"`、0 仍为开，`"true"`、1 仍为关。
+- 修复：统一 `boolOpt()` 接受真布尔与 `"true"/"false"/"1"/"0"/"on"/"off"/"yes"/"no"`。
+
+### P3-32 宿主传来的模型 id 列表被当字符表
+- 本机 providers.json 实测 `hms.models = "deepseek-v4.1-flash-free"`（字符串）、`pickedFrom = [id,...]`（数组）。`mergeModelTables` 第三参按「id→条目对象」`Object.entries`，字符串被拆成 `"0"/"1"/…` 字符键 → 用户挑选/新增的模型 id 永远不并入，宿主选了目录里没有的模型。
+- 修复：第三参兼容三种形态；字符串/数组按 id 列表处理，未知 chat 模型补 `modelEntry(id)`，judge 模型仍绝不进 chat 表。
+
+### P3-33 宿主取消模型表刷新被记成上游故障
+- 取消 → `fetchModelTable` 吞掉 abort 返回 null → 照样写 30s 失败退避 → 紧接着的正常刷新被跳过。A/B 实测：旧版「取消+正常」只打 1 次上游（第二次被退避吞掉），新版打 2 次。
+
+### P3-34 冻结条目外泄给宿主
+- `STATIC_TABLE` 内层 `Object.freeze`，`staticModelTable()` 只浅拷贝外层、`mergeModelTables` 又原样透传 → `cfg.provider.hms.models[id]` 与 `models()[id]` 是同一个冻结对象，宿主就地写即 `TypeError`。
+- 修复：`copyEntry()` 逐层拷贝 limit/cost/modalities/capabilities，静态表与合并结果都交出可写副本；静态表本体仍冻结。
+
+### 复核无问题
+http.mjs（ApiError/脱敏/timeoutSignal/apiFetch）、auth.mjs（verify 429/retryable/apiKeyOf）、relay.mjs 后半段（槽位释放/401 换号/429 三分支/503 退避/idleGuard）、limit.mjs（FIFO/overCommit/releaseOnEnd）、timing.mjs、package.json magpie 元数据。面 A 无 tools 钩子（status/quota/key 一类本插件不存在）。
+
+测试：+5，合计 **122/122 pass + CHECK PASS**。
+
 ## 1.4.16（2026-12-12）— 第十四轮自检：连接池 + 缓存层 + 压测脚本
 
 全面复检 src/pool.mjs、src/cache.mjs、src/bulk-import.mjs、src/usage.mjs、src/relay.mjs、scripts/bench-*.mjs、scripts/loadtest-gateway.mjs，修复 2 个 P3 + 3 个 P2 缺陷（其中 P2-25 属数据破坏级）。

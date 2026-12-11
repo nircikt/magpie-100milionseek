@@ -8,7 +8,12 @@ import { parseCredentialBlob, dedupeEntries, isValidKey } from "../src/bulk-impo
 import { redact, maskKey } from "../src/http.mjs";
 import { buildUsage } from "../src/usage.mjs";
 import { authBody, uidOf, apiKeyOf } from "../src/auth.mjs";
-import { staticModelTable, mergeModelTables } from "../src/models.mjs";
+import {
+  staticModelTable,
+  mergeModelTables,
+  cachedModelTable,
+  resetModelTableCache,
+} from "../src/models.mjs";
 
 const KEY_A = "hms-abcdef123456";
 const KEY_B = "hms-zyxwvu987654";
@@ -1083,5 +1088,80 @@ test("P2-25 压测脚本不得读写生产健康账本，且必须校验参数/�
   const loadtest = rf(j(ROOT, "scripts", "loadtest-gateway.mjs"), "utf8");
   assert.match(loadtest, /intArg\("--n"/, "loadtest-gateway 必须校验 --n，避免 0 请求假绿");
   assert.match(loadtest, /intArg\("--port"/, "loadtest-gateway 必须校验 --port");
+});
+
+test("P2-28 options=null/标量不得让插件工厂整体 reject", async () => {
+  const R = _internal.readOptions;
+  const base = R({});
+  for (const bad of [null, 42, "x", []]) {
+    assert.deepEqual(R(bad), base, `readOptions(${JSON.stringify(bad)}) 应回退默认`);
+  }
+  const hooks = await HundredMillionSeekPlugin({}, null);
+  assert.equal(hooks.auth.provider, "hms");
+});
+
+test("P3-29/30 providerId 先归一再校验；proxy direct 大小写不敏感", () => {
+  const R = _internal.readOptions;
+  assert.equal(R({ providerId: "HMS2" }).providerId, "hms2");
+  assert.equal(R({ providerId: " Hms-Free " }).providerId, "hms-free");
+  assert.equal(R({ providerId: "bad!" }).providerId, "");
+  assert.equal(R({ proxy: "DIRECT" }).proxy, "direct");
+  assert.equal(R({ proxy: " Direct " }).proxy, "direct");
+  assert.equal(R({ proxy: "http://127.0.0.1:7897" }).proxy, "http://127.0.0.1:7897");
+  assert.equal(R({ proxy: null }).proxy, "");
+});
+
+test("P3-31 布尔选项 ('false'/0/'true'/1) 口径统一", () => {
+  const R = _internal.readOptions;
+  assert.equal(R({}).liveModelList, true);
+  assert.equal(R({ liveModelList: "false" }).liveModelList, false);
+  assert.equal(R({ liveModelList: 0 }).liveModelList, false);
+  assert.equal(R({ keyFailover: "off" }).keyFailover, false);
+  assert.equal(R({ keyFailover: 0 }).keyFailover, false);
+  assert.equal(R({ keyFailover: "true" }).keyFailover, true);
+  assert.equal(R({ debugTiming: "true" }).debugTiming, true);
+  assert.equal(R({ debugTiming: 1 }).debugTiming, true);
+  assert.equal(R({ debugTiming: "false" }).debugTiming, false);
+});
+
+test("P3-32/34 模型表接受宿主 id 列表且不外泄冻结条目", () => {
+  const st = staticModelTable();
+  const id = Object.keys(st)[0];
+  // 宿主 providers.json 实测 models 是字符串、pickedFrom 是数组
+  assert.deepEqual(Object.keys(mergeModelTables(st, {}, id)), [id]);
+  assert.deepEqual(Object.keys(mergeModelTables(st, {}, [id])), [id]);
+  const added = mergeModelTables(st, {}, ["new-free-model"]);
+  assert.ok(added["new-free-model"]?.limit?.context > 0);
+  assert.equal(mergeModelTables(st, {}, ["jev-1.13-free"])["jev-1.13-free"], undefined);
+  // 老形态「id → 条目对象」的属性覆盖仍生效
+  const merged = mergeModelTables(st, { live: { id: "live" } }, { live: { name: "mine" } });
+  assert.equal(merged.live.name, "mine");
+  // 静态表交出去的条目必须可被宿主就地写（原来 Object.freeze 直接抛 TypeError）
+  st[id].limit.context = 12345;
+  assert.equal(st[id].limit.context, 12345);
+  assert.equal(staticModelTable()[id].limit.context, 198000);
+});
+
+test("P3-33 宿主取消模型表刷新不写 30s 失败退避", async () => {
+  resetModelTableCache();
+  const base = "https://fixture-abort.invalid";
+  let calls = 0;
+  const stub = async () => {
+    calls += 1;
+    throw new Error("aborted");
+  };
+  const ac = new AbortController();
+  ac.abort();
+  const first = await cachedModelTable({
+    base,
+    apiKey: KEY_A,
+    fetchImpl: stub,
+    signal: ac.signal,
+  });
+  assert.equal(first.aborted, true);
+  assert.equal(calls, 1);
+  const second = await cachedModelTable({ base, apiKey: KEY_A, fetchImpl: stub });
+  assert.equal(calls, 2, "取消后紧接着的正常刷新必须真的打上游，不能被 30s 退避跳过");
+  assert.equal(second.cached, false);
 });
 

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * magpie-100milionseek — 100 Million Seek (100milionseek.top) 的 Magpie provider 插件。
  *
  * 只做一件事：把站的 hms- API Key 变成 magpie 里能登录、能用的模型供应商。
@@ -81,6 +81,26 @@ import { createUsage } from "./src/usage.mjs";
 import { redact } from "./src/http.mjs";
 import { getUpstreamDispatcher, ensureUpstreamDispatcher, poolInfo } from "./src/pool.mjs";
 
+const TRUE_WORDS = new Set(["true", "1", "on", "yes", "enabled"]);
+const FALSE_WORDS = new Set(["false", "0", "off", "no", "disabled"]);
+
+/**
+ * 宿主 options 里的布尔。GUI 勾选框给的是真布尔，但 plugins.json 手改 / 老版本配置里
+ * 会出现 "false" / 0 —— 以前 liveModelList/keyFailover 用 `!== false`（"false" 仍是开）、
+ * debugTiming 用 `=== true`（"true" 仍是关），同一份配置两种口径（P3-31）。
+ */
+function boolOpt(value, fallback) {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value !== 0 : fallback;
+  if (typeof value === "string") {
+    const v = value.trim().toLowerCase();
+    if (!v) return fallback;
+    if (TRUE_WORDS.has(v)) return true;
+    if (FALSE_WORDS.has(v)) return false;
+  }
+  return fallback;
+}
+
 function clampInt(value, min, max, fallback) {
   // 宿主未配置的数字选项可能是 ""：Number("")=0 会骗过 isFinite，把 maxInflight/sessionRetry
   // 静默降到 0（关闸/关重试）。空串/null/undefined 一律回退默认（P2-1，陷阱 #95）。
@@ -92,85 +112,88 @@ function clampInt(value, min, max, fallback) {
 
 /** 收口所有 options；未知字段忽略，默认值来自 config。 */
 function readOptions(raw = {}) {
-  const providerId =
-    typeof raw.providerId === "string" && PROVIDER_ID_RE.test(raw.providerId.trim())
-      ? raw.providerId.trim().toLowerCase()
-      : DEFAULTS.providerId;
+  // 宿主可能把 options 传成 null / 数组 / 标量（plugins.json 里 options 被清空或被改成字符串）：
+  // 以前直接读 raw.providerId → TypeError → 工厂整体 reject，供应商整块不加载（P2-28）。
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  // providerId 先归一（trim + 小写）再校验：以前先跑正则再 toLowerCase，于是 "HMS2"/"Hms-Free"
+  // 校验失败 → 静默回退默认 id，用户配的 provider id 完全没生效（P3-29）。
+  const wantedId = typeof src.providerId === "string" ? src.providerId.trim().toLowerCase() : "";
+  const providerId = PROVIDER_ID_RE.test(wantedId) ? wantedId : DEFAULTS.providerId;
   return {
     providerId,
     maxConcurrency: clampInt(
-      raw.maxConcurrency,
+      src.maxConcurrency,
       CLAMP.maxConcurrency[0],
       CLAMP.maxConcurrency[1],
       DEFAULTS.maxConcurrency
     ),
     usageCacheMs: clampInt(
-      raw.usageCacheMs,
+      src.usageCacheMs,
       CLAMP.usageCacheMs[0],
       CLAMP.usageCacheMs[1],
       DEFAULTS.usageCacheMs
     ),
     usageTimeoutMs: clampInt(
-      raw.usageTimeoutMs,
+      src.usageTimeoutMs,
       CLAMP.usageTimeoutMs[0],
       CLAMP.usageTimeoutMs[1],
       DEFAULTS.usageTimeoutMs
     ),
-    liveModelList: raw.liveModelList !== false,
+    liveModelList: boolOpt(src.liveModelList, true),
     modelListTtlMs: clampInt(
-      raw.modelListTtlMs,
+      src.modelListTtlMs,
       CLAMP.modelListTtlMs[0],
       CLAMP.modelListTtlMs[1],
       DEFAULTS.modelListTtlMs
     ),
-    importMax: clampInt(raw.importMax, CLAMP.importMax[0], CLAMP.importMax[1], DEFAULTS.importMax),
-    keyLabel: typeof raw.keyLabel === "string" ? raw.keyLabel.trim() : DEFAULTS.keyLabel,
-    debugTiming: raw.debugTiming === true,
+    importMax: clampInt(src.importMax, CLAMP.importMax[0], CLAMP.importMax[1], DEFAULTS.importMax),
+    keyLabel: typeof src.keyLabel === "string" ? src.keyLabel.trim() : DEFAULTS.keyLabel,
+    debugTiming: boolOpt(src.debugTiming, false),
     // 工具裁剪名单：精确名或 "前缀*"
-    dropTools: Array.isArray(raw.dropTools)
-      ? raw.dropTools.filter((s) => typeof s === "string" && s.trim()).map((s) => s.trim())
+    dropTools: Array.isArray(src.dropTools)
+      ? src.dropTools.filter((s) => typeof s === "string" && s.trim()).map((s) => s.trim())
       : DEFAULTS.dropTools,
-    // "direct" | "http://..." | ""（跟环境变量）
-    proxy:
-      raw.proxy === "direct"
-        ? "direct"
-        : typeof raw.proxy === "string"
-          ? raw.proxy.trim()
-          : DEFAULTS.proxy,
+    // "direct" | "http://..." | ""（跟环境变量）；"DIRECT"/"Direct" 也算 direct（P3-30）
+    proxy: (() => {
+      if (typeof src.proxy !== "string") return DEFAULTS.proxy;
+      const p = src.proxy.trim();
+      if (!p) return DEFAULTS.proxy;
+      return p.toLowerCase() === "direct" ? "direct" : p;
+    })(),
     // 429 并发限流时插件内重试次数（0 = 关，直接交给宿主）
     sessionRetry: clampInt(
-      raw.sessionRetry,
+      src.sessionRetry,
       CLAMP.sessionRetry[0],
       CLAMP.sessionRetry[1],
       DEFAULTS.sessionRetry
     ),
     // 503 站点过载时的重试次数与退避基准（饱和时 503 回得很快，多试几次很划算）
-    busyRetry: clampInt(raw.busyRetry, CLAMP.busyRetry[0], CLAMP.busyRetry[1], DEFAULTS.busyRetry),
+    busyRetry: clampInt(src.busyRetry, CLAMP.busyRetry[0], CLAMP.busyRetry[1], DEFAULTS.busyRetry),
     busyRetryBaseMs: clampInt(
-      raw.busyRetryBaseMs,
+      src.busyRetryBaseMs,
       CLAMP.busyRetryBaseMs[0],
       CLAMP.busyRetryBaseMs[1],
       DEFAULTS.busyRetryBaseMs
     ),
     // 插件内在途请求上限：站点饱和阈值实测 10~24 并发，且换 Key 无效 → 默认压到 8
     maxInflight: clampInt(
-      raw.maxInflight,
+      src.maxInflight,
       CLAMP.maxInflight[0],
       CLAMP.maxInflight[1],
       DEFAULTS.maxInflight
     ),
     // 排队超过这么久就放行（超发），免得队尾被宿主先掐断
     queueMaxWaitMs: clampInt(
-      raw.queueMaxWaitMs,
+      src.queueMaxWaitMs,
       CLAMP.queueMaxWaitMs[0],
       CLAMP.queueMaxWaitMs[1],
       DEFAULTS.queueMaxWaitMs
     ),
     // 429 时插件内换 Key 重发（不依赖宿主是否认识 x-magpie-failover）
-    keyFailover: raw.keyFailover !== false,
+    keyFailover: boolOpt(src.keyFailover, true),
     // SSE 空闲看门狗（0 = 关）：上游挂死时掐断流并释放并发槽位
     streamIdleMs: clampInt(
-      raw.streamIdleMs,
+      src.streamIdleMs,
       CLAMP.streamIdleMs[0],
       CLAMP.streamIdleMs[1],
       DEFAULTS.streamIdleMs

@@ -69,11 +69,40 @@ export function isChatModel(live) {
   return CHAT_ENDPOINT_RE.test(endpoint);
 }
 
+/**
+ * 条目深一层拷贝：静态表与在线表里的嵌套对象是 `Object.freeze` 的，直接把同一个引用
+ * 交给宿主 → 宿主一旦就地写（补字段 / 改 limit）就在宿主侧抛 TypeError（P3-34）。
+ */
+function copyEntry(model) {
+  if (!model || typeof model !== "object") return model;
+  const out = { ...model };
+  for (const k of ["limit", "cost"]) {
+    if (model[k] && typeof model[k] === "object") out[k] = { ...model[k] };
+  }
+  if (model.modalities && typeof model.modalities === "object") {
+    out.modalities = { ...model.modalities };
+    for (const k of ["input", "output"]) {
+      if (Array.isArray(model.modalities[k])) out.modalities[k] = [...model.modalities[k]];
+    }
+  }
+  if (model.capabilities && typeof model.capabilities === "object") {
+    out.capabilities = { ...model.capabilities };
+    for (const k of ["input", "output"]) {
+      if (model.capabilities[k] && typeof model.capabilities[k] === "object") {
+        out.capabilities[k] = { ...model.capabilities[k] };
+      }
+    }
+  }
+  return out;
+}
+
 /** 静态兜底表（永远可用，不依赖网络）。表内容冻结，避免调用方改到共享对象。 */
 const STATIC_TABLE = Object.freeze({ [DEFAULT_MODEL]: Object.freeze(modelEntry(DEFAULT_MODEL)) });
 
 export function staticModelTable() {
-  return { ...STATIC_TABLE };
+  const out = {};
+  for (const [id, model] of Object.entries(STATIC_TABLE)) out[id] = copyEntry(model);
+  return out;
 }
 
 /**
@@ -207,6 +236,19 @@ export async function cachedModelTable(options = {}) {
       modelTableStats.upstream += 1;
       return { table, cached: false };
     }
+    // 宿主取消（关掉模型列表 / 切页）不是上游故障：以前照样写失败时刻 → 30s 内正常调用
+    // 也被退避跳过，用户看到的是「刚关一下列表，模型窗口就退回静态值」（P3-33）。
+    if (options.signal?.aborted) {
+      const staleOnAbort = modelStore.getStale(key);
+      if (staleOnAbort) modelTableStats.stale += 1;
+      return {
+        table: staleOnAbort ?? null,
+        cached: true,
+        stale: Boolean(staleOnAbort),
+        fellBack: !staleOnAbort,
+        aborted: true,
+      };
+    }
     // 上游挂了：记失败时刻进 30s 退避；有旧值继续用，模型列表不该因此变空
     modelFailAt.set(key, Date.now());
     const stale = modelStore.getStale(key);
@@ -218,6 +260,15 @@ export async function cachedModelTable(options = {}) {
   });
 }
 
+/** 宿主 providerCfg.models 的 id 列表形态：magpie 实测是字符串（单选）或 id 数组（多选）。 */
+function previousIdList(previous) {
+  if (typeof previous === "string") return previous.trim() ? [previous.trim()] : [];
+  if (Array.isArray(previous)) {
+    return previous.filter((s) => typeof s === "string" && s.trim()).map((s) => s.trim());
+  }
+  return [];
+}
+
 /**
  * 合并静态 + 在线 + 用户改动。优先级：**用户 providerCfg.models > 在线上游 > 静态兜底**。
  * （1.3.0 修：以前 `if (!merged[id])` 让静态条目挡住在线条目，于是上游的
@@ -225,18 +276,31 @@ export async function cachedModelTable(options = {}) {
  */
 export function mergeModelTables(staticTable, liveTable, previous = {}) {
   const merged = {};
-  for (const [id, model] of Object.entries(staticTable ?? {})) merged[id] = model;
+  for (const [id, model] of Object.entries(staticTable ?? {})) merged[id] = copyEntry(model);
   for (const [id, model] of Object.entries(liveTable ?? {})) {
     if (!model || typeof model !== "object") continue;
     const base = merged[id];
     merged[id] = base
       ? { ...base, ...model, limit: { ...(base.limit ?? {}), ...(model.limit ?? {}) } }
-      : model;
+      : copyEntry(model);
   }
-  for (const [id, prev] of Object.entries(previous ?? {})) {
+  // 「用户改动」旧形态：id → 条目对象（宿主老版本）。就地写属性合并。
+  const prevMap =
+    previous && typeof previous === "object" && !Array.isArray(previous) ? previous : {};
+  for (const [id, prev] of Object.entries(prevMap)) {
     if (merged[id] && prev && typeof prev === "object") {
       merged[id] = { ...merged[id], ...prev, limit: { ...merged[id].limit, ...(prev.limit ?? {}) } };
     }
+  }
+  // 新形态：宿主 providers.json 的 models 实测是字符串、pickedFrom 是 id 数组。以前一律按
+  // 「id→条目对象」遍历，字符串被拆成 "0"/"1"/… 字符键 → 用户挑选的 id 永远并进来（P3-32）。
+  for (const id of previousIdList(previous)) {
+    if (merged[id]) continue;
+    if (id === "__proto__" || id === "constructor" || id === "prototype") continue;
+    // judge 模型绝不进 chat 表（选中必然 400 wrong_endpoint）；其余未知 id 补一个最简条目，
+    // 否则「宿主已选中、目录里却没有」→ 请求无模型可用。
+    if (id === JUDGE_MODEL) continue;
+    merged[id] = modelEntry(id);
   }
   return merged;
 }
