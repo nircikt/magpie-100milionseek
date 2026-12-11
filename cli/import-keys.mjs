@@ -2,7 +2,8 @@
 /**
  * magpie-100milionseek 批量导入 CLI
  *
- * 背景：Magpie 宿主没有 auth.import hook，登录态统一存在
+ * 背景：宿主支持 auth.import / importFrom 私有钩子（插件已实现 GUI 批量粘贴）；
+ *   本 CLI 是另一条更快的批量通道。登录态统一存在
  *   ~/.config/magpie/plugin-auth.json
  * 结构（扁平对象）：第一个账号在 "hms" 键，其余在 "hms#<slot>" 键。
  * 本脚本把「粘贴的一段文本」智能识别成 hms- Key，逐条校验后写进这个文件。

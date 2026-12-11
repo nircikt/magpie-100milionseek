@@ -3,8 +3,9 @@
  *
  * 只做一件事：把站的 hms- API Key 变成 magpie 里能登录、能用的模型供应商。
  * - 登录：只填 Key（GET /v1/models 校验），base 固定 https://100milionseek.top/v1。
- * - 批量导入：Magpie 宿主没有 auth.import hook，所以走独立 CLI（见 README +
- *   cli/import-keys.mjs），直接把多个 Key 写成 plugin-auth.json 的 hms / hms#slot 条目。
+ * - 批量导入：宿主支持 auth.import / importFrom 私有钩子（契约速查 §P1.2，随版本漂移），
+ *   插件已实现 GUI 批量粘贴（见 authHook.import）；独立 CLI（cli/import-keys.mjs）是另一条
+ *   更快的批量通道，直接把多个 Key 写成 plugin-auth.json 的 hms / hms#slot 条目。
  *
  * 导出说明：Magpie 把「导出的每个函数」都当插件调用，故只导出一个工厂函数，
  * 测试用的内部对象叫 _internal（非函数）。

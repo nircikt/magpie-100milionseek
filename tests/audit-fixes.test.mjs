@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { _internal } from "../index.mjs";
+import { _internal, HundredMillionSeekPlugin } from "../index.mjs";
 import { quotaFromHeaders } from "../src/auth.mjs";
 import { exhaustedUsage, createUsage, resetUsageCache } from "../src/usage.mjs";
 import { createKeyHealth } from "../src/key-health.mjs";
@@ -507,4 +507,21 @@ test("P1-4d translateError：单账号 Rate limit 429 不冠额度耗尽前缀�
   const q = await quotaFetch(chatUrl, { method: "POST", body: "{}" });
   const qj = await q.json();
   assert.match(qj.error.message, /余额不足/, "真额度耗尽仍冠 broke 命中词让宿主 failCredit");
+});
+
+test("import 钩子契约：success 顶层 key + failed 形态 + 去重（宿主真支持 auth.import）", async () => {
+  // keyFailover:false → 不读真实 plugin-auth.json，避免测试碰用户登录态
+  const plugin = await HundredMillionSeekPlugin({}, { keyFailover: false });
+  assert.equal(typeof plugin.auth.import, "function", "auth.import 钩子在场");
+  assert.ok(plugin.auth.importFrom, "importFrom 文案在场");
+  const blob = "hms-aaa111\nhms-aaa111\nhms-bbb222\nnot-a-key\nhms-ccc333";
+  const results = await plugin.auth.import([blob], { verify: false });
+  const ok = results.filter((r) => r.type === "success");
+  const bad = results.filter((r) => r.type === "failed");
+  assert.equal(ok.length, 3, "三把合法 Key 去重后成功（aaa111 重复只算一次）");
+  // BUG#3 铁律：import 成功项 key 必须在顶层，不能塞进 {auth:{key}}（keptAs 只认顶层 key）
+  assert.ok(ok.every((r) => typeof r.key === "string" && r.key.startsWith("hms-")), "success 顶层 key");
+  assert.ok(ok.every((r) => r.type === "success"), "type 字段为 success");
+  assert.ok(bad.length >= 1, "非法形态/未识别行报 failed");
+  assert.ok(bad.every((r) => typeof r.error === "string" && r.error), "failed 带 error 文案");
 });

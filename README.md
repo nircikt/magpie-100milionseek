@@ -299,7 +299,7 @@ bun cli/import-keys.mjs --dry-run keys.txt
         "usageTimeoutMs": 6000,       // 额度探测超时，必须比 Magpie UI 超时短
         "liveModelList": true,        // 在线刷新模型表
         "modelListTtlMs": 3600000,
-        "importMax": 200,             // GUI 批量粘贴解析上限（宿主无 import hook；CLI 单列写 1000）
+        "importMax": 200,             // GUI 批量粘贴（auth.import 钩子）解析��限；CLI 单列写 1000
         "keyLabel": "",               // 单 Key 登录默认备注
         "debugTiming": false,         // 打开后 stderr 打一行 [hms] 耗时（TTFB/总耗时）
         "proxy": "",                  // ""=跟环境变量；"direct"=强制直连；或 "http://127.0.0.1:7897"

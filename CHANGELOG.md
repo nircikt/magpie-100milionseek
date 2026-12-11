@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.6（2026-12-11）— 第六轮自检：import 钩子文档纠偏 + 契约回归测试
+
+新角度复核 config 常量/正则一致性、relay opts 解析、index readOptions 与 import 钩子，对照技能契约速查核实，97/97 测试绿 + CHECK PASS。
+
+- **import 钩子文档纠偏（事实性错误）**：index.mjs 头注释、cli/import-keys.mjs 头注释、README options 表三处都写「Magpie 宿主没有 auth.import hook」——**与契约不符**。契约速查 §P1.2 明列 `import` / `importFrom` 为宿主私有 auth 字段（从本机/文件批量导入账号），插件 `authHook.import` 早已正确实现（success 顶层 key + failed 形态 + 去重）。改为如实描述：宿主支持该钩子（随版本漂移），GUI 批量粘贴可用，CLI 是另一条更快的批量通道。
+- **import 契约回归测试 +1**：实例化插件工厂调 `auth.import`（verify:false 离线），断言三把合法 Key 去重后 success、key 在顶层（BUG#3 铁律：不能塞进 `{auth:{key}}`，否则宿主 keptAs 报 gave nothing to keep）、非法行 failed 带 error。锁住这条被文档误否认的真实能力。
+- 复核无问���：config KEY_RE/KEY_GLOBAL_RE/key-pool KEY_RE 三处形态一致、CHAT_ENDPOINT_RE 正确剔 judge、DEFAULTS↔CLAMP 对齐；relay dropRules 已过滤非空字符串（`r.endsWith` 无抛错风险）、sessionRetry/busyRetry 等的空串陷阱由 index `clampInt` 在生产路径前置守卫（relay 宽解析仅 _internal 直调可达，非生产 bug）；readOptions 全部数字选项走 clampInt 空串回退；usage hook `{...base,plan}` 不就地改缓存对象；provider.models 无 key 回退静态表。
+
 ## 1.4.5（2026-12-11）— 第五轮自检：额度口径第三处统一 + 死代码清理
 
 新角度逐行复核此前未深审的模块（pool/key-pool/cache/models/bulk-import/cli/timing/cache-key）与 relay 重试/故障转移环的槽位记账，96/96 测试绿 + CHECK PASS。
