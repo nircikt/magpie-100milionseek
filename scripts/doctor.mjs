@@ -14,7 +14,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import https from "node:https";
 import http from "node:http";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import net from "node:net";
@@ -78,7 +78,8 @@ function bad(label, detail, hint) {
 }
 
 // ── HTTP（默认直连；--proxy 走 CONNECT 隧道）──────────────────────────────────
-function httpRequest(url, { method = "GET", headers = {}, body, timeoutMs = TIMEOUT } = {}) {
+// 可被测试导入（tests/cli.test.mjs）；main() 只在本文件作为脚本运行时执行。
+export function httpRequest(url, { method = "GET", headers = {}, body, timeoutMs = TIMEOUT } = {}) {
   const u = new URL(url);
   const opts = {
     method,
@@ -96,6 +97,28 @@ function httpRequest(url, { method = "GET", headers = {}, body, timeoutMs = TIME
     for (const [k, v] of Object.entries(res.headers || {})) h[k] = Array.isArray(v) ? v.join(", ") : v;
     return h;
   };
+  // 挂到 res 流上的统一收尾：end 正常结束；close 在 end 之前到达 = 上游半关闭/截断，
+  // 必须落一个结果而不是让 Promise 永久挂死（实测 FIN+部分 body → 永不 end 也永不
+  // timeout 的 socket 空闲计时器不触发，P2-18）。任一先到只生效一次。
+  const resSettler = (res, resolve, reject) => {
+    let settled = false;
+    const settle = (fn) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
+    const chunks = [];
+    res.on("data", (c) => chunks.push(c));
+    res.on("end", () => settle(() => resolve(finish(res.statusCode, Buffer.concat(chunks).toString("utf8"), rawHeadersOf(res)))));
+    // P2-18：end 之前先到 close = 上游半关闭/截断（content-length 未读满）。
+    // 旧版只监听 end → Promise 永久挂死，整条 doctor 命令卡住（实测半关闭变体）。
+    res.on("close", () =>
+      settle(() =>
+        reject(new Error(`响应在 body 完成前断开（已收 ${Buffer.concat(chunks).length} 字节，content-length 未读满）`)),
+      ),
+    );
+    return chunks;
+  };
 
   const doDirect = () => {
     const mod = u.protocol === "http:" ? http : https;
@@ -103,9 +126,7 @@ function httpRequest(url, { method = "GET", headers = {}, body, timeoutMs = TIME
       const req = mod.request(
         { hostname: u.hostname, port: u.port || (u.protocol === "http:" ? 80 : 443), path: u.pathname + u.search, ...opts },
         (res) => {
-          const chunks = [];
-          res.on("data", (c) => chunks.push(c));
-          res.on("end", () => resolve(finish(res.statusCode, Buffer.concat(chunks).toString("utf8"), rawHeadersOf(res))));
+          resSettler(res, resolve, reject);
         },
       );
       req.on("timeout", () => req.destroy(new Error(`timeout ${timeoutMs}ms`)));
@@ -135,9 +156,7 @@ function httpRequest(url, { method = "GET", headers = {}, body, timeoutMs = TIME
         const tlsReq = https.request(
           { hostname: u.hostname, port: u.port || 443, path: u.pathname + u.search, ...opts, agent: false, createConnection: () => socket },
           (r) => {
-            const chunks = [];
-            r.on("data", (c) => chunks.push(c));
-            r.on("end", () => resolve(finish(r.statusCode, Buffer.concat(chunks).toString("utf8"), rawHeadersOf(r))));
+            resSettler(r, resolve, reject);
           },
         );
         tlsReq.on("timeout", () => tlsReq.destroy(new Error(`timeout ${timeoutMs}ms`)));
@@ -358,10 +377,15 @@ function summarize() {
   return failures.length === 0 ? 0 : 1;
 }
 
-main()
-  .then((code) => process.exit(code))
-  .catch((e) => {
-    if (JSON_OUT) console.log(JSON.stringify({ version: VERSION, ok: false, error: String(e?.message ?? e) }));
-    else console.error(`✗ 自检脚本自身出错：${e?.message ?? e}`);
-    process.exit(2);
-  });
+// 只在本文件被当作脚本执行时才跑 main（测试 import 本文件时绝不联网/退出进程）。
+const isMain =
+  process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  main()
+    .then((code) => process.exit(code))
+    .catch((e) => {
+      if (JSON_OUT) console.log(JSON.stringify({ version: VERSION, ok: false, error: String(e?.message ?? e) }));
+      else console.error(`✗ 自检脚本自身出错：${e?.message ?? e}`);
+      process.exit(2);
+    });
+}

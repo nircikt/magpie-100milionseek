@@ -65,10 +65,19 @@ function parseArgs(args) {
         process.exit(2);
       }
       out[a.slice(2)] = v;
-    } else if (a.startsWith("--provider=")) out.provider = a.split("=")[1];
-    else if (a.startsWith("--config=")) out.config = a.slice(a.indexOf("=") + 1);
-    else if (a.startsWith("--proxy=")) out.proxy = a.slice(a.indexOf("=") + 1);
-    else if (!a.startsWith("-")) out.files.push(a);
+    } else if (a.startsWith("--provider=") || a.startsWith("--config=") || a.startsWith("--proxy=")) {
+      const name = a.slice(2, a.indexOf("="));
+      const v = a.slice(a.indexOf("=") + 1);
+      // 等号形式的值同样不能为空 / 不能是另一个 flag（与空格形式一致）
+      if (!v || !v.trim() || v.startsWith("--")) {
+        console.error(`选项 --${name} 需要一个值，收到「${v || "(空)"}」。`);
+        process.exit(2);
+      }
+      out[name] = v;
+    } else if (a.startsWith("-")) {
+      console.error(`未知选项 ${a}。详见 --help。`);
+      process.exit(2);
+    } else out.files.push(a);
   }
   return out;
 }
@@ -81,12 +90,22 @@ function defaultConfigPath() {
 
 function readAuthFile(path) {
   if (!existsSync(path)) return {};
+  let raw;
   try {
-    const data = JSON.parse(readFileSync(path, "utf8"));
-    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
-  } catch {
-    return {};
+    raw = readFileSync(path, "utf8");
+  } catch (e) {
+    throw new Error(`读取登录态失败 ${path}：${e?.message ?? e}`);
   }
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch (e) {
+    throw new Error(`登录态不是合法 JSON ${path}：${e?.message ?? e}`);
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error(`登录态必须是 JSON 对象 ${path}`);
+  }
+  return data;
 }
 
 function slotSuffix(key) {
@@ -226,8 +245,8 @@ async function main() {
         delete next[name];
       }
     }
-    // 第一个账号放 provider 主键，其余放 provider#slot；主键被占则都走 slot
-    const primaryFree = !next[provider] || opt.reset;
+    // 第一个账号放 provider 主键，其余放 provider#slot；主键被占（含 --reset 保留的抖动号）则都走 slot
+    const primaryFree = !next[provider];
     verified.forEach((entry, idx) => {
       const body = authBody(entry.apiKey, { label: entry.label });
       let name;

@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.4.14（2026-12-12）— 第十三轮自检：CLI 批量导入四项数据安全隐患 + doctor 探针永久挂死
+
+新角度审计 CLI 通道（cli/import-keys.mjs）与 scripts/doctor.mjs HTTP 探针，子代理只读审计发现、主会话逐行复核确认，5 个真实缺陷全部修复。
+
+### P1-19 CLI --reset 会覆盖「明确保留」的主账号
+- `primaryFree = !next[provider] || opt.reset`：--reset 时 retryable 抖动号被保留在主键 `hms` 后，`|| opt.reset` 仍判定主键空闲，第一个新 Key 直接覆盖被保留账号 —— 报告显示 KEEP 但账号实际被替换。
+- 修复：`primaryFree = !next[provider]`（主键被占一律走 `hms#slot`）。
+
+### P1-20 CLI 读坏登录态静默吞成 {} → 整文件被覆盖
+- `readAuthFile` 把读取失败/坏 JSON/非对象一律吞成 `{}`，后续写入以 `{...authFile}` 为底 → **其他所有 provider 的登录态被一并抹掉**，退出码还是 0。
+- 修复：读取失败/坏 JSON/非对象分别抛错终止（exit 1），绝不写盘覆盖；文件不存在仍按空对象首导。
+
+### P2-21 CLI 等号形式选项空值不校验
+- `--config=`（空值）静默回落默认真实路径；`--config=--dry-run` 会把 flag 当路径真写盘（空格形式早已校验，等号形式漏了）。
+- 修复：`--provider=` / `--config=` / `--proxy=` 等号形式与空格形式同一校验：空值/后接 flag → exit 2。
+
+### P2-22 CLI 未知选项静默忽略
+- `--dryrun`（拼错）不报错，dryRun 保持 false → 用户以为只预览，实际已写盘。
+- 修复：任何未知 `-`/`--` 选项 → exit 2 并提示 --help。
+
+### P2-18 doctor HTTP 探针在上游半关闭时永久挂死
+- `httpRequest` 只监听 `res 'end'`：上游声明 content-length 后发部分 body 再 FIN（半关闭），Node 不触发 end、req error 也不响 → Promise 永不落定，整条 doctor 命令卡死。
+- 修复：统一 resSettler，end 之前先到 close = 截断 → reject 明确错误；正常 end 路径不变。doctor.mjs 同时导出 httpRequest + main 守卫（测试可导入不联网）。
+
+测试：新增 tests/cli.test.mjs 9 例（vm 执行真实 CLI 源码，fs/verify 全 mock）+ tests/doctor.test.mjs 2 例（本地服务器半关闭截断），合计 **114/114 pass** + CHECK PASS。before/after：CLI 旧源码 7/9 fail（覆盖/吞错/空值/未知选项全复现）；doctor 摘掉 close 收尾 → PENDING 复现挂死。
+
 ## 1.4.13（2026-12-12）— 第十二轮自检：Key 池 summary 虚报冷却 + TTL 假时钟失效
 
 新角度逐行复核 key-pool.mjs（Key 池/候选排序）、key-health.mjs（健康账本）、timing.mjs（打点/流 tap）、config.mjs（常量表），103/103 测试绿 + CHECK PASS。
