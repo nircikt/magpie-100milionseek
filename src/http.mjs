@@ -139,10 +139,19 @@ export function timeoutSignal(timeoutMs, signal) {
   const abort = (reason) => {
     if (!controller.signal.aborted) controller.abort(reason);
   };
+  // 任一源 abort 后摘掉双方监听：否则请求正常完成时，挂在外部长寿 signal 上的
+  // 监听器永不释放（宿主复用同一 signal 跨多次请求 → 监听器累积泄漏）。timer 必在
+  // ms 后触发，借此把外部 signal 上的监听也摘掉，泄漏窗口收敛到超时时长而非无限。
+  const onTimer = () => { cleanup(); abort(timer.reason); };
+  const onSignal = () => { cleanup(); abort(signal.reason); };
+  const cleanup = () => {
+    timer.removeEventListener?.("abort", onTimer);
+    signal.removeEventListener?.("abort", onSignal);
+  };
   if (timer.aborted) abort(timer.reason);
-  else timer.addEventListener?.("abort", () => abort(timer.reason), { once: true });
+  else timer.addEventListener?.("abort", onTimer, { once: true });
   if (signal.aborted) abort(signal.reason);
-  else signal.addEventListener?.("abort", () => abort(signal.reason), { once: true });
+  else signal.addEventListener?.("abort", onSignal, { once: true });
   return controller.signal;
 }
 

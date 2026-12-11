@@ -319,6 +319,26 @@ test("usage singleflight：N 个并发合并成一次上游，coalesced 计数�
   for (const r of results) assert.equal(r.windows[0].amount, 1000, "每个调用者都拿到同一份结果");
 });
 
+test("timeoutSignal 手工合成（AbortSignal.any 缺失）：abort 监听器用完即清，不泄漏外部长寿 signal", async () => {
+  const { timeoutSignal } = await import("../src/http.mjs");
+  const { getEventListeners } = await import("node:events");
+  const origAny = AbortSignal.any;
+  AbortSignal.any = undefined; // 逼手工合成路径（Node24/Bun 平时走 any，此路径仅旧运行时可达）
+  try {
+    const external = new AbortController(); // 模拟宿主跨多次请求复用的长寿 signal
+    const sig = timeoutSignal(20, external.signal);
+    assert.ok(getEventListeners(external.signal, "abort").length >= 1, "合成时应在外部 signal 挂监听");
+    await new Promise((r) => setTimeout(r, 50)); // 等 20ms timer 触发
+    assert.ok(sig.aborted, "超时后合成信号应 aborted");
+    assert.equal(
+      getEventListeners(external.signal, "abort").length, 0,
+      "timer 触发后必须摘掉外部 signal 上的监听（旧版只在 signal 自身 abort 时才摘 → 正常完成永久泄漏）"
+    );
+  } finally {
+    AbortSignal.any = origAny;
+  }
+});
+
 test("dropTools：转发层裁掉命中的工具（精确名/前缀*/双形态），其余请求体不动", async () => {
   const { dropToolsFromBody } = await import("../src/relay.mjs");
   const payload = {

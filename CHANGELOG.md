@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.9（2026-12-11）— 第九轮自检：timeoutSignal 手工合成监听器泄漏修复
+
+新角度逐行复核此前未深审的基础层 http.mjs（apiFetch/timeoutSignal/redact/errorText/numberOrNull）、cache-key.mjs（指纹）、pool.mjs（连接池），99/99 测试绿 + CHECK PASS。
+
+- **timeoutSignal 手工合成 abort 监听器泄漏（P2 内存）**：`AbortSignal.any` 缺失时的手工合成路径，给外部 `signal` 挂 `{once:true}` abort 监听，但**只在该 signal 自身 abort 时才摘**。请求正常完成（无 abort）时监听器永不释放——宿主若复用同一长寿 signal 跨多次请求，监听器逐个累积（EventTarget 内存增长 + 告警）。改为任一源 abort 即 `cleanup()` 摘掉双方监听；timer 必在 ms 后触发，借此把外部 signal 上的监听也摘掉，泄漏窗口从无限收敛到超时时长。
+- **监听器泄漏回归测试 +1**：stub `AbortSignal.any=undefined` 逼手工路径，用 `events.getEventListeners` 断言 timer 触发后外部 signal 上 abort 监听数归 0。**before/after 实证**：还原旧接线该测试失败（actual 1 ≠ expected 0），修复后通过。
+- 复核无问题：cache-key `keyFingerprint`=sha1→12 hex（48 bit，≤数百账号碰撞概率 ~1e-12，非安全用途足够）；pool.mjs 一次性探测（poolProbed 在 finally 置位，1.4.0 修复在）、pipelining:1 无队头阻塞、ESM require undefined 优雅降级；http numberOrNull 逗号/空白/布尔守卫、redact 五条规则 hms- 先行、apiErrorFromResponse 401/403 signIn=expired、apiFetch 小请求读全 body（非流式，正确）。
+
 ## 1.4.8（2026-12-11）— 第八轮自检：usage coalesced 死统计修复 + 测试假绿/恒真清理
 
 新角度逐行复核两个主测试文件（plugin/limits）的假绿与恒真断言、usage singleflight 并发合并语义，98/98 测试绿 + CHECK PASS。
