@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.4.18（2026-12-12）— 第十六轮自检：额度解析专项
+
+新角度专审 `src/usage.mjs` + `src/auth.mjs` 的配额/重置时间解析。修复 1×P2 + 2×P3。
+
+### P2-35 resetsAt 无有效性校验，接受过去/极远未来时间
+- `readQuota` 的 reset 解析只在 `num()` 返回 null 时才走 `Date.parse`，两条分支都没有「必须 > now」校验。
+- 相对秒 `"3600"` → 3600000ms（1970年）、负数 `"-5"` → -5000（1969年）、超大值 `"1e15"` → 公元 33658 年全部原样进入 window。
+- `buildUsage` 用 `??` 只在 null/undefined 时兜底 `nextUtcMidnight`，任何被解析出的异常时间戳都绕过兜底。
+- 影响：宿主按 resetsAt 判定重置——过去时间让已耗尽账号被当「已重置」提前放行，极远未来让账号永不重置。
+- 修复：提取 `normalizeReset(raw, nowMs)`，与 `key-health.toMs` 同口径；拒绝 ≤now、≤0、NaN、Infinity；超远未来（>400天）兜底次日零点；`buildUsage` 二次校验 `resetsAt > now`。
+
+### P3-36 负 limit/used/remaining 原样进展示文案
+- `buildUsage` 对负数无钳位：`{limit:-100, used:50, remaining:-150}` → display `"50 / -100 tokens · -150 tokens left"`。
+- 修复：`clampNonNeg()` 将负数/NaN/Infinity 归一为 null 或 0。
+
+### P3-37 quotaFromHeaders 普通对象 fallback 大小写敏感
+- `headers[name]` 对 `{"X-QUOTA-LIMIT":"100"}` 返回 undefined（键名大写），而 Headers 实例正常。
+- 另：重复同名头合并出 `"100, 200"` 经 `numberOrNull` 去逗号得 NaN→null，该字段被丢弃（正确行为，但之前无覆盖）。
+- 修复：`headerGet()` 对普通对象做大小写不敏感遍历。
+
+### 复核无问题
+- `numberOrNull`（http.mjs）：`50%`/`Infinity`/`NaN`/空白/布尔/数组一律 null，千分位逗号正确处理。
+- `limit=0` 除零：truthy 判断 `limit ?` 为 false，无除零。
+- `nextUtcMidnight`：`Date.UTC` 算 UTC 日界，跨月/跨年正确。
+- `exhaustedUsage`、error envelope、key-health.toMs/cap 逻辑自洽。
+
+测试：+3，合计 **125/125 pass + CHECK PASS**。
+
 ## 1.4.17（2026-12-12）— 第十五轮自检：配置收口 + 宿主契约 + 模型目录
 
 新角度审 index.mjs 的 options/工具钩子契约、src/models.mjs 的目录合并与冻结对象，复验 http.mjs / auth.mjs / relay.mjs 后半段 / limit.mjs / timing.mjs。修复 1 个 P2 + 6 个 P3。

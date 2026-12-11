@@ -29,13 +29,27 @@ export function uidOf(key) {
 // 杜绝 Number(null)=0 伪造 0/0（P1-1），两份实现不再口径漂移。
 const quotaNum = numberOrNull;
 
+/**
+ * 普通对象 fallback 时做大小写不敏感匹配（P3-37）：
+ * Headers 实例本身已规范小写，但测试/内部调用可能传 `{"X-QUOTA-LIMIT":"100"}`。
+ * 重复同名头合并出的逗号串（如 "100, 200"）由 quotaNum 的 numberOrNull 自然返回 null，
+ * 不会解析成错误数字。
+ */
+function headerGet(headers, name) {
+  if (typeof headers.get === "function") return headers.get(name);
+  const lower = String(name).toLowerCase();
+  for (const k of Object.keys(headers)) {
+    if (String(k).toLowerCase() === lower) return headers[k];
+  }
+  return undefined;
+}
+
 export function quotaFromHeaders(headers) {
   if (!headers) return null;
-  const get = (name) => (typeof headers.get === "function" ? headers.get(name) : headers[name]);
-  const limit = quotaNum(get(QUOTA_HEADERS.limit));
-  const used = quotaNum(get(QUOTA_HEADERS.used));
-  const remaining = quotaNum(get(QUOTA_HEADERS.remaining));
-  const reset = get(QUOTA_HEADERS.reset);
+  const limit = quotaNum(headerGet(headers, QUOTA_HEADERS.limit));
+  const used = quotaNum(headerGet(headers, QUOTA_HEADERS.used));
+  const remaining = quotaNum(headerGet(headers, QUOTA_HEADERS.remaining));
+  const reset = headerGet(headers, QUOTA_HEADERS.reset);
   if (limit == null && used == null && remaining == null) return null;
   return { limit, used, remaining, reset: reset || "" };
 }

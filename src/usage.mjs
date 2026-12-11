@@ -19,32 +19,65 @@ function nextUtcMidnight(nowMs) {
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
 }
 
-function readQuota(headers) {
+/**
+ * 把上游给的 reset 值归一成毫秒时间戳。
+ * 与 key-health.toMs 同口径（P2-15 复用）：拒绝负数/零/NaN/Infinity，
+ * 数值 <1e12 视为秒→毫秒；额外加 nowMs 下限——过去时间戳会让宿主判定「已重置」
+ * 从而提前放行已耗尽的账号（P2-35）。超远未来（>now+400天）兜底到次日 UTC 零点。
+ */
+function normalizeReset(raw, nowMs) {
+  if (raw == null || raw === "") return null;
+  const n = num(raw);
+  let ms = null;
+  if (n != null) {
+    if (!Number.isFinite(n) || n <= 0) return null;
+    ms = n < 1e12 ? n * 1000 : n;
+  } else {
+    const t = Date.parse(String(raw));
+    if (!Number.isFinite(t)) return null;
+    ms = t;
+  }
+  // 过去时间 → 无效（宿主会当「已重置」）
+  if (ms <= nowMs) return null;
+  // 超远未来（>400天）→ 兜底到次日零点，避免公元 33658 年之类的异常值
+  const cap = nowMs + 400 * 24 * 60 * 60_000;
+  if (ms > cap) return nextUtcMidnight(nowMs);
+  return ms;
+}
+
+function readQuota(headers, nowMs) {
   if (!headers || typeof headers.get !== "function") return null;
   const limit = num(headers.get(QUOTA_HEADERS.limit));
   const used = num(headers.get(QUOTA_HEADERS.used));
   const remaining = num(headers.get(QUOTA_HEADERS.remaining));
   const resetRaw = headers.get(QUOTA_HEADERS.reset);
   if (limit == null && used == null && remaining == null) return null;
-  let resetsAt = null;
-  if (resetRaw) {
-    const n = num(resetRaw);
-    // 兼容秒级 epoch 与 ISO 字符串
-    if (n != null) resetsAt = n < 1e12 ? n * 1000 : n;
-    else {
-      const t = Date.parse(resetRaw);
-      if (Number.isFinite(t)) resetsAt = t;
-    }
-  }
+  const resetsAt = normalizeReset(resetRaw, nowMs ?? Date.now());
   return { limit, used, remaining, resetsAt };
+}
+
+/** 非负整数钳位：上游偶尔返回负数或浮点，展示层不接受（P3-36）。 */
+function clampNonNeg(v) {
+  if (v == null) return null;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.floor(n));
 }
 
 export function buildUsage(quota) {
   if (!quota) return { plan: "100 Million Seek", windows: [] };
-  const limit = quota.limit ?? (quota.used != null && quota.remaining != null ? quota.used + quota.remaining : null);
-  const amount = quota.used ?? (limit != null && quota.remaining != null ? limit - quota.remaining : null);
-  const remaining = quota.remaining ?? (limit != null && amount != null ? limit - amount : null);
-  const resetsAt = quota.resetsAt ?? nextUtcMidnight(Date.now());
+  const now = Date.now();
+  const rawLimit = quota.limit ?? (quota.used != null && quota.remaining != null ? quota.used + quota.remaining : null);
+  const rawAmount = quota.used ?? (rawLimit != null && quota.remaining != null ? rawLimit - quota.remaining : null);
+  const rawRemaining = quota.remaining ?? (rawLimit != null && rawAmount != null ? rawLimit - rawAmount : null);
+  // 负值钳位到 0：避免出现 "50 / -100 tokens · -150 tokens left"（P3-36）
+  const limit = clampNonNeg(rawLimit);
+  const amount = clampNonNeg(rawAmount);
+  const remaining = clampNonNeg(rawRemaining);
+  // resetsAt 必须 > now；normalizeReset 已过滤，这里兜底防调用方直传旧值
+  const resetsAt = (quota.resetsAt != null && quota.resetsAt > now)
+    ? quota.resetsAt
+    : nextUtcMidnight(now);
   // Magpie 规定 used 是百分比(0-100)，amount/limit 才是按数量计时。
   // 上游 x-quota-used 是绝对 token 数：塞进 used 会被当百分比 → UI 显示「剩余 0%」。
   // 百分比与绝对量都给，宿主自己按 amount/limit 算用量，display 直接显示剩余。

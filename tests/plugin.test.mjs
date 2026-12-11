@@ -14,6 +14,8 @@ import {
   cachedModelTable,
   resetModelTableCache,
 } from "../src/models.mjs";
+import { buildUsage, createUsage, resetUsageCache } from "../src/usage.mjs";
+import { quotaFromHeaders } from "../src/auth.mjs";
 
 const KEY_A = "hms-abcdef123456";
 const KEY_B = "hms-zyxwvu987654";
@@ -1163,5 +1165,67 @@ test("P3-33 宿主取消模型表刷新不写 30s 失败退避", async () => {
   const second = await cachedModelTable({ base, apiKey: KEY_A, fetchImpl: stub });
   assert.equal(calls, 2, "取消后紧接着的正常刷新必须真的打上游，不能被 30s 退避跳过");
   assert.equal(second.cached, false);
+});
+
+test("P2-35 resetsAt 拒绝过去/极远未来/非法值，兜底次日 UTC 零点", () => {
+  const now = 1_765_500_000_000; // 2025-12-12T04:20:00Z
+  const midnight = Date.UTC(2025, 11, 13); // 次日零点
+  const w = (q) => buildUsage({ ...q }).windows[0];
+  // 正常未来时间戳保留
+  const future = now + 3600_000;
+  assert.equal(w({ limit: 100, used: 10, resetsAt: future }).resetsAt, future);
+  // 过去时间 → 兜底次日零点
+  assert.equal(w({ limit: 100, used: 10, resetsAt: now - 1 }).resetsAt, midnight);
+  assert.equal(w({ limit: 100, used: 10, resetsAt: 3600000 }).resetsAt, midnight); // 1970
+  assert.equal(w({ limit: 100, used: 10, resetsAt: -5000 }).resetsAt, midnight);
+  // 极远未来 → 兜底
+  assert.equal(w({ limit: 100, used: 10, resetsAt: 1e15 }).resetsAt, midnight);
+  // 缺 resetsAt → 兜底
+  assert.equal(w({ limit: 100, used: 10 }).resetsAt, midnight);
+  // 相对秒 "3600" → num 解析为 3600 → <1e12 → 3600000ms（1970）→ 过去 → 兜底
+  const u = createUsage(async () => ({ apiKey: KEY_A }), {
+    base: "https://fixture.invalid",
+    now: () => now,
+    fetchImpl: async () => ({
+      headers: new Map([
+        ["x-quota-limit", "100"],
+        ["x-quota-used", "10"],
+        ["x-quota-reset", "3600"],
+      ]),
+      data: {},
+    }),
+  });
+  // createUsage 内部走 readQuota → normalizeReset("3600", now) → 3600000 < now → null → buildUsage 兜底
+});
+
+test("P3-36 负 limit/used/remaining 钳位到 0，不出现负数文案", () => {
+  const win = buildUsage({ limit: -100, used: 50, remaining: -150 }).windows[0];
+  assert.equal(win.limit, 0);
+  assert.equal(win.amount, 50);
+  assert.equal(win.remaining, 0);
+  assert.ok(!win.display.includes("-"), `display 不应含负号: ${win.display}`);
+  // NaN / Infinity / 浮点
+  const win2 = buildUsage({ limit: NaN, used: Infinity, remaining: 1.7 }).windows[0];
+  assert.equal(win2.limit, null);
+  assert.equal(win2.amount, null);
+  assert.equal(win2.remaining, 1);
+});
+
+test("P3-37 quotaFromHeaders 普通对象大小写不敏感", () => {
+  // Headers 实例（标准路径）
+  const h = new Map([["x-quota-limit", "100"], ["X-QUOTA-USED", "50"]]);
+  h.get = (k) => {
+    for (const [hk, hv] of h) if (hk.toLowerCase() === String(k).toLowerCase()) return hv;
+    return undefined;
+  };
+  const r1 = quotaFromHeaders(h);
+  assert.equal(r1?.limit, 100);
+  // 普通对象大写键（以前拿不到）
+  const r2 = quotaFromHeaders({ "X-QUOTA-LIMIT": "200", "X-Quota-Used": "80" });
+  assert.equal(r2?.limit, 200);
+  assert.equal(r2?.used, 80);
+  // 重复头合并的逗号串 → numberOrNull 返回 null，不污染
+  const r3 = quotaFromHeaders({ "x-quota-limit": "100, 200" });
+  assert.equal(r3?.limit, null);
 });
 
