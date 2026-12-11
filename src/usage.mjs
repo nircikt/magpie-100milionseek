@@ -162,9 +162,11 @@ export function createUsage(getAuth, opts = {}) {
     };
 
     const pending = usageInflight.has(cacheKey);
+    // coalesced 必须在 fn 外计：singleflight 只对首个调用者执行 fn（其余直接拿现有
+    // promise，fn 不跑），把计数放 fn 里则首个调用者 pending=false → 恒 0（假统计）。
+    if (pending) usageStats.coalesced += 1;
     try {
       return await singleflight(usageInflight, cacheKey, async () => {
-        if (pending) usageStats.coalesced += 1;
         // 排队期间别人可能已经刷好了
         const again = usageStore.peek(cacheKey);
         if (again && again.age < ttl) {

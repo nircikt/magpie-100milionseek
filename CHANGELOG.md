@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.8（2026-12-11）— 第八轮自检：usage coalesced 死统计修复 + 测试假绿/恒真清理
+
+新角度逐行复核两个主测试文件（plugin/limits）的假绿与恒真断言、usage singleflight 并发合并语义，98/98 测试绿 + CHECK PASS。
+
+- **usage `coalesced` 恒 0 假统计（P2 观测缺陷）**：`createUsage` 把 `if (pending) usageStats.coalesced += 1` 放在 singleflight 的 fn **内部**，但 `singleflight`（cache.mjs）只对**首个**调用者执行 fn（其余并发调用者直接拿现有 promise，fn 根本不跑）。首个调用者 `pending=false` → 该计数永远不增，`usageStats.coalesced` 恒 0，doctor/诊断里「并发合并了几次」永远是 0，掩盖了真实发生的合并。把计数移到 fn **外**（`pending` 判定后、singleflight 调用前），每个加入现有 inflight 的调用者各计一次。
+- **singleflight 并发回归测试 +1**：扣住上游让 5 个并发 `usage()` 全挂到同一 inflight，断言上游只打 1 次、`coalesced===4`、5 个调用者拿到同一份结果。**before/after 实证**：还原旧接线该测试失败（coalesced 0≠4），修复后通过。
+- **uidOf 恒真断言清理（测试假绿）**：plugin.test.mjs 旧 `assert.equal(uidOf(KEY_A), uidOf(KEY_A))` 是恒真（自己等于自己，证明不了任何性质）。改为断言确定性（同 key 同 uid）、区分度（不同 key 不同 uid，账号去重靠它）、形态（hms- 前缀）、不含明文 key。
+- 复核无问题：limits.test.mjs 全部真断言（闸峰值/换号顺序/超时值截获/clamp）；usage TTL/stale-while-error/负缓存/singleflight 成败都清 inflight（cache.mjs settle 双路）；readQuota 秒级 epoch×1000 与 ISO 兼容；buildUsage used 百分比口径；exhaustedUsage used=100 排队尾。
+
 ## 1.4.7（2026-12-11）— 第七轮自检：README 散文 import 纠偏补全 + check 防回归守卫
 
 新角度复核 check.mjs 假绿风险、key-health 冷却语义、scripts 本机路径泄漏、loadtest 鉴权（实测），97/97 测试绿 + CHECK PASS。

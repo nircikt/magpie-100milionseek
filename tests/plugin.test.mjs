@@ -121,7 +121,12 @@ test("登录态结构：authBody 扁平、用 type:api、uid 不含明文", () =
   assert.equal(body.label, "测试");
   assert.equal(body.accountId.includes("hms-"), true);
   assert.equal(body.accountId.includes(KEY_A), false);
-  assert.equal(uidOf(KEY_A), uidOf(KEY_A));
+  // uid 确定性 + 区分度 + 形态（旧断言 uidOf(A)===uidOf(A) 是恒真，证明不了任何性质）
+  const uidA = uidOf(KEY_A);
+  assert.equal(uidOf(KEY_A), uidA, "同 key 同 uid（确定性）");
+  assert.notEqual(uidOf(KEY_B), uidA, "不同 key 必须不同 uid（账号去重靠它）");
+  assert.ok(uidA.startsWith("hms-"), "uid 带 hms- 前缀");
+  assert.equal(uidA.includes(KEY_A), false, "uid 不含明文 key");
   assert.equal(apiKeyOf(body), KEY_A);
 });
 
@@ -282,6 +287,36 @@ test("usage 缓存：TTL 内不重打上游；上游挂了回退旧值", async (
   assert.equal(calls, 2, "过期后重打");
   assert.equal(third.windows[0].amount, 1000, "上游失败回退旧值，不给 UI 报错");
   assert.ok(usageStats.stale >= 1);
+});
+
+test("usage singleflight：N 个并发合并成一次上游，coalesced 计数正确（旧版恒 0 假统计）", async () => {
+  const { createUsage, resetUsageCache, usageStats } = await import("../src/usage.mjs");
+  resetUsageCache();
+  let calls = 0;
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const fakeFetch = async () => {
+    calls += 1;
+    await gate; // 扣住上游，让 5 个调用者都挂到同一个 inflight 上
+    return new Response("{}", {
+      status: 200,
+      headers: {
+        "x-quota-limit": "100000000",
+        "x-quota-used": "1000",
+        "x-quota-remaining": "99999000",
+        "x-quota-reset": String(Math.floor(Date.now() / 1000) + 86400),
+      },
+    });
+  };
+  const usage = createUsage(() => authBody(KEY_A), { ttlMs: 1_000, timeoutMs: 2_000, fetchImpl: fakeFetch });
+  const all = Promise.all(Array.from({ length: 5 }, () => usage()));
+  await new Promise((r) => setTimeout(r, 30)); // 让 5 个都进入 singleflight
+  release();
+  const results = await all;
+  assert.equal(calls, 1, "5 个并发只打一次上游（singleflight 合并）");
+  assert.equal(usageStats.upstream, 1);
+  assert.equal(usageStats.coalesced, 4, "后 4 个加入者各计一次（旧版把计数放 fn 里 → 恒 0）");
+  for (const r of results) assert.equal(r.windows[0].amount, 1000, "每个调用者都拿到同一份结果");
 });
 
 test("dropTools：转发层裁掉命中的工具（精确名/前缀*/双形态），其余请求体不动", async () => {
