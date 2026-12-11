@@ -21,13 +21,16 @@ const KEY_RE = /^hms-[A-Za-z0-9_\-]{6,}$/;
 export function createKeyPool(provider = "hms", opts = {}) {
   const file = opts.path || process.env.MAGPIE_AUTH_FILE || DEFAULT_PATH;
   const ttlMs = Math.max(1_000, Number(opts.ttlMs) || TTL_MS);
+  // TTL 时钟与 health 同源：调用方注入 opts.now（测试假时钟）时缓存过期也走它，
+  // 否则 allKeys 用真实 Date.now，假时钟对池缓存完全无效（不可测且口径分裂）。
+  const clock = opts.now || Date.now;
   // 健康状态：调用方可注入共享实例；不注入就自建（测试可用 healthFile 隔离）
   const health = opts.health || createKeyHealth({ file: opts.healthFile, now: opts.now });
   let cached = null;
   let cachedAt = 0;
 
   function allKeys() {
-    const now = Date.now();
+    const now = clock();
     if (cached && now - cachedAt < ttlMs) return cached;
     let keys = [];
     try {
@@ -69,7 +72,11 @@ export function createKeyPool(provider = "hms", opts = {}) {
     summary() {
       const all = allKeys();
       const snap = health.snapshot();
-      return { total: all.length, cooling: Math.min(snap.cooling, all.length), rows: snap.rows };
+      // cooling 必须按「池内 Key ∩ 冷却账本」算：账本里可能留着已被用户删除的账号
+      // 的冷却记录（auth 冷却长达 6h），直接拿 snap.cooling（账本全量）会把池外
+      // 死号算进来 → 「池 N/N 可用」虚低，明明全健康却显示有号不可用。
+      const cooling = all.reduce((n, k) => n + (health.isCooling(k) ? 1 : 0), 0);
+      return { total: all.length, cooling, rows: snap.rows };
     },
     get size() {
       return allKeys().length;

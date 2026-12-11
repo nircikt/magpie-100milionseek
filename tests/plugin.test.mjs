@@ -777,6 +777,50 @@ test("Key 健康：额度耗尽的账号被记冷却，池子把它排到最后�
   assert.equal(pool.summary().cooling, 0);
 });
 
+test("Key 池 summary：池外死号的冷却记录不得算进「池 N/N 可用」（旧版账本全量虚报）", async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { createKeyPool } = _internal;
+  const KA = "hms-aaa111bbb222";
+  const KB = "hms-bbb222ccc333";
+  const K_OUT = "hms-out999dead88"; // 已被用户从账号库删除、但��本还留着 6h auth 冷却的旧号
+  const dir = mkdtempSync(join(tmpdir(), "hms-pool-summary-"));
+  const authFile = join(dir, "auth.json");
+  const healthFile = join(dir, "health.json");
+  writeFileSync(authFile, JSON.stringify({ hms: { key: KA }, "hms#b": { key: KB } }), "utf8");
+  const pool = createKeyPool("hms", { path: authFile, healthFile });
+
+  pool.health.markFailure(K_OUT, "auth"); // 池外死号进账本
+  assert.equal(pool.summary().total, 2);
+  assert.equal(pool.summary().cooling, 0, "池内两把全健康，池外死号的冷却不能算进来（旧版=1）");
+
+  pool.health.markFailure(KB, "rate"); // 池内一把真冷却
+  assert.equal(pool.summary().cooling, 1, "只算池内冷却的那把（旧版=2）");
+});
+
+test("Key 池 TTL 尊重 opts.now 假时钟（旧版 allKeys 用真实 Date.now，假时钟无效）", async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { createKeyPool } = _internal;
+  const KA = "hms-aaa111bbb222";
+  const KB = "hms-bbb222ccc333";
+  const dir = mkdtempSync(join(tmpdir(), "hms-pool-clock-"));
+  const authFile = join(dir, "auth.json");
+  const healthFile = join(dir, "health.json");
+  writeFileSync(authFile, JSON.stringify({ hms: { key: KA } }), "utf8");
+  let t = 1_000_000;
+  const pool = createKeyPool("hms", { path: authFile, healthFile, ttlMs: 1_000, now: () => t });
+  assert.equal(pool.size, 1);
+
+  writeFileSync(authFile, JSON.stringify({ hms: { key: KA }, "hms#b": { key: KB } }), "utf8");
+  t += 500;
+  assert.equal(pool.size, 1, "TTL 内仍用缓存，不重读磁盘");
+  t += 1_000;
+  assert.equal(pool.size, 2, "TTL 过后必须重读磁盘看到新号（旧版假时钟无效 → 永远 1）");
+});
+
 test("Key 健康：冷却状态跨实例持久化（重启插件后仍然记得谁废了）", async () => {
   const { mkdtempSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");

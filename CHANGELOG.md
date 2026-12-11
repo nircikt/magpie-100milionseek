@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.13（2026-12-12）— 第十二轮自检：Key 池 summary 虚报冷却 + TTL 假时钟失效
+
+新角度逐行复核 key-pool.mjs（Key 池/候选排序）、key-health.mjs（健康账本）、timing.mjs（打点/流 tap）、config.mjs（常量表），103/103 测试绿 + CHECK PASS。
+
+- **summary() 把池外死号的冷却算进「池 N/N 可用」（P3 显示虚低）**：`cooling: Math.min(snap.cooling, all.length)` 拿的是**账本全量**冷却数——用户删除账号后，账本里该号的冷却记录还会留到到期（auth 冷却长达 6h），Math.min 只是钳位不是交集。结果：池内全健康却显示「池 2/3 可用」。改为按「池内 Key ∩ 冷却账本」逐把 `health.isCooling` 统计。
+- **allKeys() TTL 用真实 Date.now，opts.now 假时钟无效（P3 可测性/口径分裂）**：opts.now 只传给了 health，池缓存自己用 Date.now——注入假时钟的调用方（测试/诊断）对池 TTL 完全失控。改为 `const clock = opts.now || Date.now` 与 health 同源。
+- **回归测试 +2（before/after 实证）**：①池外死号 auth 冷却进账本，summary.cooling 必须 0（旧版 1≠0 失败）、池内一把真冷却必须 1（旧版 2）；②假时钟 ttlMs=1000，TTL 内不重读、TTL 过后必须看到新号（旧版假时钟无效 → 永远 1，1≠2 失败）。
+- 复核无问题：key-health merge-on-save+tombstone+唯一 tmp+3s RELOAD+quota 封顶次日零点；timing 关闭零开销/首 chunk 只记一次/tapStream locked 回退；config KEY_RE/CLAMP/CHAT_ENDPOINT_RE/ICON 与 README 一致。
+
 ## 1.4.12（2026-12-12）— 第十一轮自检补漏：import 路径 proxy 退化修复 + 源码级守卫
 
 1.4.11 修了 `usageFor`/`providerHook.models` 两处 `opts.proxy || undefined`，复核时遗漏了第三处 `authHook.import` 的 `proxyOpt`（index.mjs L337）。本轮补上，并加源码级守卫防再漏。101/101 测试绿 + CHECK PASS。
@@ -54,7 +63,7 @@
 
 - **import 钩子文档纠偏（事实性错误）**：index.mjs 头注释、cli/import-keys.mjs 头注释、README options 表三处都写「Magpie 宿主没有 auth.import hook」——**与契约不符**。契约速查 §P1.2 明列 `import` / `importFrom` 为宿主私有 auth 字段（从本机/文件批量导入账号），插件 `authHook.import` 早已正确实现（success 顶层 key + failed 形态 + 去重）。改为如实描述：宿主支持该钩子（随版本漂移），GUI 批量粘贴可用，CLI 是另一条更快的批量通道。
 - **import 契约回归测试 +1**：实例化插件工厂调 `auth.import`（verify:false 离线），断言三把合法 Key 去重后 success、key 在顶层（BUG#3 铁律：不能塞进 `{auth:{key}}`，否则宿主 keptAs 报 gave nothing to keep）、非法行 failed 带 error。锁住这条被文档误否认的真实能力。
-- 复核无问���：config KEY_RE/KEY_GLOBAL_RE/key-pool KEY_RE 三处形态一致、CHAT_ENDPOINT_RE 正确剔 judge、DEFAULTS↔CLAMP 对齐；relay dropRules 已过滤非空字符串（`r.endsWith` 无抛错风险）、sessionRetry/busyRetry 等的空串陷阱由 index `clampInt` 在生产路径前置守卫（relay 宽解析仅 _internal 直调可达，非生产 bug）；readOptions 全部数字选项走 clampInt 空串回退；usage hook `{...base,plan}` 不就地改缓存对象；provider.models 无 key 回退静态表。
+- 复核无问题：config KEY_RE/KEY_GLOBAL_RE/key-pool KEY_RE 三处形态一致、CHAT_ENDPOINT_RE 正确剔 judge、DEFAULTS↔CLAMP 对齐；relay dropRules 已过滤非空字符串（`r.endsWith` 无抛错风险）、sessionRetry/busyRetry 等的空串陷阱由 index `clampInt` 在生产路径前置守卫（relay 宽解析仅 _internal 直调可达，非生产 bug）；readOptions 全部数字选项走 clampInt 空串回退；usage hook `{...base,plan}` 不就地改缓存对象；provider.models 无 key 回退静态表。
 
 ## 1.4.5（2026-12-11）— 第五轮自检：额度口径第三处统一 + 死代码清理
 
@@ -66,7 +75,7 @@
 - 复核无问题：cache TTL/LRU/singleflight、key-pool 健康排序/冷却兜底、pool 连接池探测、models 原型名守卫/judge 剔除/merge 优先级、bulk-import 全局抓取/去重/尾分隔符剥离、cli 原子写/时间戳备份/--reset 保留抖动号、relay 重试环各路径 dropSlot 无泄漏、timing/cache-key。
 - 回归测试 +1：单账号 Rate limit 429 不冠额度耗尽前缀 / 真额度耗尽仍冠 broke 命中词。
 
-## 1.4.4（2026-12-11���— 第四轮自检：请求构造 + 弃读放槽 + 额度口径统一
+## 1.4.4（2026-12-11）— 第四轮自检：请求构造 + 弃读放槽 + 额度口径统一
 
 新角度逐行复核请求构造路径与宿主接线，95/95 测试绿 + CHECK PASS。
 
@@ -77,7 +86,7 @@
 - idleGuard 对 null body（204/HEAD）加守卫。
 - 回归测试 +6：duplex 三态、弃读 SSE 放槽、releaseOnEnd maxHoldMs、usage 限流不误判、isQuotaExhaustedText 分档、resetsAt UTC 零点。
 
-## 1.4.3���2026-12-11）— 第三轮自检：看门狗回归修复
+## 1.4.3（2026-12-11）— 第三轮自检：看门狗回归修复
 
 复查 1.4.2 新代码引入的回归，89/89 测试绿 + CHECK PASS。
 
@@ -104,7 +113,7 @@
 - **P2 模型表负缓存**：刷新失败 30s 退避，不再每请求打上游。
 - **P2 markFellBack**：回退表打 `magpie.fellBack` symbol。
 - **P2 账本 merge-on-save**：并发写不丢键；`markSuccess` 用 tombstone 防磁盘旧记录复活；quota 冷却封顶次日 UTC 零点。
-- **P2 CLI 导入**：原子写（tmp+rename）��时间戳 .bak、retryable 保留原条目、flag 吞值守卫；bulk-import 剥尾部 `-/_` 分隔符。
+- **P2 CLI 导入**：原子写（tmp+rename）+时间戳 .bak、retryable 保留原条目、flag 吞值守卫；bulk-import 剥尾部 `-/_` 分隔符。
 - **P2 契约自检**：新增 `scripts/check.mjs`（manifest/icon/单工厂/_internal/契约字段/版本一致/无本机路径/无长 token）+ `package.json` 的 `magpie.providers` manifest。
 
 ### 第二轮（发布前收尾）
