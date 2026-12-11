@@ -19,6 +19,9 @@ function nextUtcMidnight(nowMs) {
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
 }
 
+/** reset 最远只认 400 天：再远一律当异常值兜底（normalizeReset 与 buildUsage 共用，避免口径漂移）。 */
+const RESET_MAX_AHEAD_MS = 400 * 24 * 60 * 60_000;
+
 /**
  * 把上游给的 reset 值归一成毫秒时间戳。
  * 与 key-health.toMs 同口径（P2-15 复用）：拒绝负数/零/NaN/Infinity，
@@ -40,8 +43,7 @@ function normalizeReset(raw, nowMs) {
   // 过去时间 → 无效（宿主会当「已重置」）
   if (ms <= nowMs) return null;
   // 超远未来（>400天）→ 兜底到次日零点，避免公元 33658 年之类的异常值
-  const cap = nowMs + 400 * 24 * 60 * 60_000;
-  if (ms > cap) return nextUtcMidnight(nowMs);
+  if (ms > nowMs + RESET_MAX_AHEAD_MS) return nextUtcMidnight(nowMs);
   return ms;
 }
 
@@ -74,10 +76,15 @@ export function buildUsage(quota) {
   const limit = clampNonNeg(rawLimit);
   const amount = clampNonNeg(rawAmount);
   const remaining = clampNonNeg(rawRemaining);
-  // resetsAt 必须 > now；normalizeReset 已过滤，这里兜底防调用方直传旧值
-  const resetsAt = (quota.resetsAt != null && quota.resetsAt > now)
-    ? quota.resetsAt
-    : nextUtcMidnight(now);
+  // resetsAt 必须落在 (now, now+400天] 内：调用方可能直传旧值/异常值（不经过 readQuota），
+  // 这里与 normalizeReset 同口径再守一次，过去时间与公元 33658 年都兜底到次日零点（P2-35）。
+  const rawReset = quota.resetsAt;
+  const resetOk =
+    typeof rawReset === "number" &&
+    Number.isFinite(rawReset) &&
+    rawReset > now &&
+    rawReset <= now + RESET_MAX_AHEAD_MS;
+  const resetsAt = resetOk ? rawReset : nextUtcMidnight(now);
   // Magpie 规定 used 是百分比(0-100)，amount/limit 才是按数量计时。
   // 上游 x-quota-used 是绝对 token 数：塞进 used 会被当百分比 → UI 显示「剩余 0%」。
   // 百分比与绝对量都给，宿主自己按 amount/limit 算用量，display 直接显示剩余。

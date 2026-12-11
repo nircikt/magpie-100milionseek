@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.4.19（2026-12-12）— 纠正 1.4.18 的两处交付缺陷
+
+1.4.18 发布时带着两个真实缺陷，本轮实测复现并修复（1.4.18 的「125/125」当时并不成立）。
+
+### P1-38 测试文件重复 import，整套 plugin.test.mjs 无法加载
+- 1.4.18 新增用例时又写了一遍 `import { buildUsage, ... } from "../src/usage.mjs"`，与文件第 9 行原有导入冲突。
+- 实测：`node --test tests/plugin.test.mjs` → `SyntaxError: Identifier 'buildUsage' has already been declared`，整文件零用例执行；全量套件 `tests 63 / pass 62 / fail 1`（失败项就是该文件本身）。
+- 修复：合并 usage/auth 的导入各一处。修复后全量 **125/125 pass**。
+
+### P2-39 buildUsage 未守「极远未来」上限，直传 resetsAt 绕过防护
+- 1.4.18 只在 `readQuota → normalizeReset` 里做了 400 天上限；`buildUsage` 仅校验 `> now`。
+- 实测：`buildUsage({limit:100,used:10,resetsAt:1e15}).windows[0].resetsAt` → `1000000000000000`（公元 33658 年）原样交给宿主；调用方直传（exhaustedUsage / 宿主自带 quota）完全绕过防护。
+- 修复：提取共享常量 `RESET_MAX_AHEAD_MS`，`buildUsage` 用同一区间 `(now, now+400天]` 校验，越界兜底次日 UTC 零点。
+
+### 测试自身口径纠正
+- `buildUsage` 的 window 不含 `remaining` 字段（只有 display 里的剩余文案），原断言 `win.remaining === 0` 属误判，改为断言 display 全文。
+- `quotaFromHeaders` 三字段全无效时整体返回 `null`，原断言 `r3?.limit === null` 实际拿到 undefined，改为断言整体 null，并补「另一字段有效时 limit 为 null」的用例。
+- P2-35 补端到端断言：假上游回 `x-quota-reset: "3600"`（旧版当 1970 年）→ 窗口 resetsAt 必须等于次日 UTC 零点且在未来。
+
+验证：**125/125 pass + CHECK PASS**（真实输出，非估计）。
+
 ## 1.4.18（2026-12-12）— 第十六轮自检：额度解析专项
 
 新角度专审 `src/usage.mjs` + `src/auth.mjs` 的配额/重置时间解析。修复 1×P2 + 2×P3。

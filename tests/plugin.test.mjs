@@ -6,16 +6,14 @@ import {
 } from "../index.mjs";
 import { parseCredentialBlob, dedupeEntries, isValidKey } from "../src/bulk-import.mjs";
 import { redact, maskKey } from "../src/http.mjs";
-import { buildUsage } from "../src/usage.mjs";
-import { authBody, uidOf, apiKeyOf } from "../src/auth.mjs";
+import { buildUsage, createUsage, resetUsageCache } from "../src/usage.mjs";
+import { authBody, uidOf, apiKeyOf, quotaFromHeaders } from "../src/auth.mjs";
 import {
   staticModelTable,
   mergeModelTables,
   cachedModelTable,
   resetModelTableCache,
 } from "../src/models.mjs";
-import { buildUsage, createUsage, resetUsageCache } from "../src/usage.mjs";
-import { quotaFromHeaders } from "../src/auth.mjs";
 
 const KEY_A = "hms-abcdef123456";
 const KEY_B = "hms-zyxwvu987654";
@@ -1167,48 +1165,48 @@ test("P3-33 宿主取消模型表刷新不写 30s 失败退避", async () => {
   assert.equal(second.cached, false);
 });
 
-test("P2-35 resetsAt 拒绝过去/极远未来/非法值，兜底次日 UTC 零点", () => {
-  const now = 1_765_500_000_000; // 2025-12-12T04:20:00Z
-  const midnight = Date.UTC(2025, 11, 13); // 次日零点
-  const w = (q) => buildUsage({ ...q }).windows[0];
+test("P2-35 resetsAt 拒绝过去/极远未来/非法值，兜底次日 UTC 零点", async () => {
+  const now = Date.now();
+  const d = new Date(now);
+  const midnight = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+  const w = (q) => buildUsage(q).windows[0];
   // 正常未来时间戳保留
   const future = now + 3600_000;
   assert.equal(w({ limit: 100, used: 10, resetsAt: future }).resetsAt, future);
-  // 过去时间 → 兜底次日零点
+  // 过去时间 / 1970 / 负数 → 兜底次日零点
   assert.equal(w({ limit: 100, used: 10, resetsAt: now - 1 }).resetsAt, midnight);
-  assert.equal(w({ limit: 100, used: 10, resetsAt: 3600000 }).resetsAt, midnight); // 1970
+  assert.equal(w({ limit: 100, used: 10, resetsAt: 3600000 }).resetsAt, midnight);
   assert.equal(w({ limit: 100, used: 10, resetsAt: -5000 }).resetsAt, midnight);
-  // 极远未来 → 兜底
+  // 极远未来 / 缺字段 → 兜底
   assert.equal(w({ limit: 100, used: 10, resetsAt: 1e15 }).resetsAt, midnight);
-  // 缺 resetsAt → 兜底
   assert.equal(w({ limit: 100, used: 10 }).resetsAt, midnight);
-  // 相对秒 "3600" → num 解析为 3600 → <1e12 → 3600000ms（1970）→ 过去 → 兜底
-  const u = createUsage(async () => ({ apiKey: KEY_A }), {
-    base: "https://fixture.invalid",
-    now: () => now,
-    fetchImpl: async () => ({
-      headers: new Map([
-        ["x-quota-limit", "100"],
-        ["x-quota-used", "10"],
-        ["x-quota-reset", "3600"],
-      ]),
-      data: {},
-    }),
+
+  // 端到端：上游给相对秒 "3600"（旧版会当成 1970 年交给宿主）→ 必须兜底成未来时刻
+  resetUsageCache();
+  const usage = createUsage(async () => ({ key: KEY_A }), {
+    base: "https://fixture-reset.invalid",
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "x-quota-limit": "100", "x-quota-used": "10", "x-quota-reset": "3600" },
+      }),
   });
-  // createUsage 内部走 readQuota → normalizeReset("3600", now) → 3600000 < now → null → buildUsage 兜底
+  const u = await usage();
+  assert.equal(u.windows[0].resetsAt, midnight);
+  assert.ok(u.windows[0].resetsAt > Date.now(), "resetsAt 必须在未来");
 });
 
-test("P3-36 负 limit/used/remaining 钳位到 0，不出现负数文案", () => {
+test("P3-36 负 limit/used/remaining 钳位，不出现负数文案", () => {
   const win = buildUsage({ limit: -100, used: 50, remaining: -150 }).windows[0];
   assert.equal(win.limit, 0);
   assert.equal(win.amount, 50);
-  assert.equal(win.remaining, 0);
+  assert.equal(win.display, "50 / 0 tokens · 0 tokens left");
   assert.ok(!win.display.includes("-"), `display 不应含负号: ${win.display}`);
-  // NaN / Infinity / 浮点
+  // NaN / Infinity 归一为 null（不伪造 0），浮点向下取整
   const win2 = buildUsage({ limit: NaN, used: Infinity, remaining: 1.7 }).windows[0];
   assert.equal(win2.limit, null);
   assert.equal(win2.amount, null);
-  assert.equal(win2.remaining, 1);
+  assert.equal(win2.display, "");
 });
 
 test("P3-37 quotaFromHeaders 普通对象大小写不敏感", () => {
@@ -1218,14 +1216,16 @@ test("P3-37 quotaFromHeaders 普通对象大小写不敏感", () => {
     for (const [hk, hv] of h) if (hk.toLowerCase() === String(k).toLowerCase()) return hv;
     return undefined;
   };
-  const r1 = quotaFromHeaders(h);
-  assert.equal(r1?.limit, 100);
+  assert.equal(quotaFromHeaders(h)?.limit, 100);
   // 普通对象大写键（以前拿不到）
   const r2 = quotaFromHeaders({ "X-QUOTA-LIMIT": "200", "X-Quota-Used": "80" });
   assert.equal(r2?.limit, 200);
   assert.equal(r2?.used, 80);
-  // 重复头合并的逗号串 → numberOrNull 返回 null，不污染
-  const r3 = quotaFromHeaders({ "x-quota-limit": "100, 200" });
-  assert.equal(r3?.limit, null);
+  // 重复头合并的逗号串 → numberOrNull 返回 null，不污染成 100200
+  const r4 = quotaFromHeaders({ "x-quota-limit": "100, 200", "x-quota-used": "5" });
+  assert.equal(r4.limit, null);
+  assert.equal(r4.used, 5);
+  // 三个字段全无效 → 整体 null（不伪造 0/0）
+  assert.equal(quotaFromHeaders({ "x-quota-limit": "100, 200" }), null);
 });
 
