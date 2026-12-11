@@ -299,6 +299,21 @@ function idleGuard(body, idleMs) {
   let reader = null;
   let timer = null;
   let timedOut = false;
+  // 行缓冲：data: 帧可能被 TCP 拆到两个 chunk（「…da」+「ta:…」），逐 chunk 正则会漏判
+  // → 健康慢流被误杀。攒到完整行再判；keepalive 注释行（: ping）不含 data: 不续期。
+  let pending = "";
+  const noteFrame = (text) => {
+    pending += text;
+    const cut = pending.lastIndexOf("\n");
+    if (cut < 0) {
+      // 超长无换行（异常上游）：只留行首 16 字符够判 data: 前缀，防 pending 无界增长
+      if (pending.length > 65536) pending = pending.slice(0, 16);
+      return;
+    }
+    const complete = pending.slice(0, cut).replace(/\r/g, "\n");
+    pending = pending.slice(cut + 1);
+    if (/(^|\n)data:/.test(complete)) arm();
+  };
   const arm = () => {
     clearTimeout(timer);
     timer = setTimeout(() => {
@@ -339,7 +354,7 @@ function idleGuard(body, idleMs) {
         } catch {
           /* 二进制帧不参与续期判断 */
         }
-        if (/(^|\r?\n)data:/.test(text)) arm();
+        if (text) noteFrame(text);
         controller.enqueue(step.value);
       } catch (e) {
         clearTimeout(timer);
@@ -399,8 +414,14 @@ export function createFetch(getAuth, opts = {}) {
 
   // 插件内总并发闸。实测：站点饱和阈值在 10~24 并发之间，而且**换 Key 无效**
   //（24 并发分散到 18 个账号照样 13×503）。所以在插件里排队，把在途压在阈值以下。
-  const gateLimitRaw = Number(opts.maxInflight);
-  const gateLimit = Number.isFinite(gateLimitRaw) ? Math.trunc(gateLimitRaw) : MAX_INFLIGHT;
+  // 空串/null 回退默认（陷阱 #95）：Number("")/Number(null)=0 会静默关闸。
+  const gateRaw = opts.maxInflight;
+  const gateLimit =
+    gateRaw == null || (typeof gateRaw === "string" && gateRaw.trim() === "")
+      ? MAX_INFLIGHT
+      : Number.isFinite(Number(gateRaw))
+        ? Math.trunc(Number(gateRaw))
+        : MAX_INFLIGHT;
   const gate =
     opts.gate && typeof opts.gate.acquire === "function"
       ? opts.gate
@@ -408,9 +429,13 @@ export function createFetch(getAuth, opts = {}) {
         ? createGate(gateLimit)
         : null;
   // 排队多久还没槽位就放行（超发）：站点慢的时候，守在闸里等会被宿主先掐断
-  const queueMaxWaitMs = Number.isFinite(Number(opts.queueMaxWaitMs))
-    ? Math.max(0, Math.min(300_000, Math.trunc(Number(opts.queueMaxWaitMs))))
-    : QUEUE_MAX_WAIT_MS;
+  const queueRaw = opts.queueMaxWaitMs;
+  const queueMaxWaitMs =
+    queueRaw == null || (typeof queueRaw === "string" && queueRaw.trim() === "")
+      ? QUEUE_MAX_WAIT_MS
+      : Number.isFinite(Number(queueRaw))
+        ? Math.max(0, Math.min(300_000, Math.trunc(Number(queueRaw))))
+        : QUEUE_MAX_WAIT_MS;
 
   // 429 时插件内换 Key 重发：opts.fallbackKeys(currentKey) → 其它 Key 数组
   // 由 index.mjs 从 plugin-auth.json 构造；传 null/不传 = 不换号（测试可精确控制）
@@ -490,8 +515,9 @@ export function createFetch(getAuth, opts = {}) {
     }
 
     // 请求体：默认原样透传；配置了 dropTools 才在转发层裁工具（只动 body.tools）
-    // Request input 的 body 是一次性流：clone 一份再读，原 Request 不被消费
-    let body = init?.body ?? (reqInput?.body ? reqInput.clone().body : undefined);
+    // Request input 的 body 直接取用（fetch 语义本就消费它）；不用 clone()——
+    // clone 会 tee 出一条永不读的分支，把整个 body 缓冲在内存里，且 body 已用时会抛 TypeError。
+    let body = init?.body ?? reqInput?.body ?? undefined;
     if (dropRules.length && body && isChatRequest(url)) {
       body = dropToolsFromBody(body, dropRules);
     }

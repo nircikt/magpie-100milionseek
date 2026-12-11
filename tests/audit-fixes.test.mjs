@@ -329,3 +329,83 @@ test("守卫统一：usage/auth 共用 http.numberOrNull（千分位串也认）
   assert.equal(q.limit, 100000000);
   assert.equal(q.used, 1401);
 });
+
+// ---- 第三轮（1.4.3）回归 ----
+
+test("P2-10b data: 帧被拆成两半（da+ta:）也续期，不误杀健康慢流", async () => {
+  const mk = () => {
+    let to = null;
+    let stopped = false;
+    return new ReadableStream({
+      start(c) {
+        let i = 0;
+        const tick = () => {
+          if (stopped) return;
+          try { c.enqueue(enc.encode("da")); } catch { return; }
+          to = setTimeout(() => {
+            if (stopped) return;
+            try { c.enqueue(enc.encode('ta: {"x":1}\n\n')); } catch { return; }
+            i += 1;
+            if (i >= 5) { try { c.close(); } catch { /* 已关 */ } return; }
+            to = setTimeout(tick, 30);
+            to.unref?.();
+          }, 30);
+          to.unref?.();
+        };
+        tick();
+      },
+      cancel() { stopped = true; clearTimeout(to); },
+    });
+  };
+  const f = _internal.createFetch(() => authBody(), { streamIdleMs: 100, fetchImpl: async () => sseRes(mk()) });
+  const r = await f(chatUrl, { method: "POST", body: "{}" });
+  const { err, n } = await drain(r.body);
+  assert.equal(err, null, "拆帧的健康流不得被误杀（行缓冲续期）");
+  assert.ok(n >= 10, "两半 chunk 都原样透传");
+});
+
+test("P2-10b data 帧之后的纯 keepalive 不靠陈旧缓冲续期（照样掐断）", async () => {
+  const mk = () => {
+    let iv = null;
+    let to = null;
+    return new ReadableStream({
+      start(c) {
+        c.enqueue(enc.encode('data: {"x":1}\n\n'));
+        iv = setInterval(() => { try { c.enqueue(enc.encode(": ping\n\n")); } catch { /* 已关 */ } }, 20);
+        iv.unref?.();
+        to = setTimeout(() => { clearInterval(iv); try { c.close(); } catch { /* 已关 */ } }, 400);
+        to.unref?.();
+      },
+      cancel() { clearInterval(iv); clearTimeout(to); },
+    });
+  };
+  const f = _internal.createFetch(() => authBody(), { streamIdleMs: 80, fetchImpl: async () => sseRes(mk()) });
+  const r = await f(chatUrl, { method: "POST", body: "{}" });
+  const { err } = await drain(r.body);
+  assert.equal(err?.code, "stream_idle_timeout", "data 帧后的 keepalive 不续期");
+});
+
+test("R12b Request 流式 body 直接消费（不 clone，不 tee 缓冲）", async () => {
+  let seenBody = null;
+  const fetchFn = _internal.createFetch(() => authBody(), {
+    fetchImpl: async (url, init) => { seenBody = init.body; return jsonRes(200, { choices: [] }); },
+  });
+  const streamBody = new ReadableStream({
+    start(c) { c.enqueue(enc.encode(JSON.stringify({ model: "s", messages: [] }))); c.close(); },
+  });
+  const req = new Request(chatUrl, { method: "POST", body: streamBody, duplex: "half" });
+  const res = await fetchFn(req);
+  assert.equal(res.status, 200);
+  const sent = await new Response(seenBody).text();
+  assert.match(sent, /"model":"s"/, "流式 body 透传");
+});
+
+test("陷阱#95 createFetch：maxInflight/queueMaxWaitMs 空串不静默关闸", async () => {
+  const fetchFn = _internal.createFetch(() => authBody(), {
+    maxInflight: "",
+    queueMaxWaitMs: "",
+    fetchImpl: async () => jsonRes(200, { choices: [] }),
+  });
+  const res = await fetchFn(chatUrl, { method: "POST", body: "{}" });
+  assert.equal(res.status, 200, "空串回退默认闸，请求正常");
+});

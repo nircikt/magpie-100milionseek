@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.3（2026-12-11）— 第三轮自检：看门狗回归修复
+
+复查 1.4.2 新代码引入的回归，89/89 测试绿 + CHECK PASS。
+
+- **SSE 看门狗拆帧误杀（P2 回归）**：1.4.2 的 `idleGuard` 逐 chunk 正则匹配 `data:`，帧被 TCP 拆成两半（`…da` + `ta:…`）时两半都不匹配 → 健康慢流被误判空闲掐断。改为**行缓冲**：攒到完整行再判 `data:`，跨 chunk 拆帧正确续期；keepalive 注释行不续期（且不再靠陈旧缓冲误续期）；超长无换行时 pending 封顶 64K 防无界增长。
+- **Request body 直接消费**：1.4.2 用 `reqInput.clone().body` 会 tee 出一条永不读的分支，把整个 body 缓冲在内存，且 body 已用时 clone 抛 TypeError。改为直接取 `reqInput.body`（fetch 语义本就消费它）。
+- **陷阱 #95 补全**：`createFetch` 的 `maxInflight`/`queueMaxWaitMs` 空串/null 回退默认（`Number("")/Number(null)=0` 会静默关闸/零等待超发），与 `streamIdleMs` 同口径。
+- 回归测试 +4：拆帧续期、data 后纯 keepalive 照样掐断、流式 body Request 透传、空串不关闸。
+
 ## 1.4.2（2026-12-11）— 全面审计修复版
 
 两轮自检（39 项发现去重排序）后的修复合集。85/85 测试绿 + `scripts/check.mjs` 契约自检 PASS。
