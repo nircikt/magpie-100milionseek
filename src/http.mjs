@@ -52,8 +52,10 @@ export function isQuotaExhaustedText(text) {
 
 export function parseJson(text) {
   if (typeof text !== "string" || !text) return null;
+  // 上游偶尔带 UTF-8 BOM：JSON.parse 会直接抛，错误体的 code/message 全丢（P3-42）
+  const s = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
   try {
-    return JSON.parse(text);
+    return JSON.parse(s);
   } catch {
     return null;
   }
@@ -155,19 +157,21 @@ export function timeoutSignal(timeoutMs, signal) {
   return controller.signal;
 }
 
-/** 从响应构造 ApiError，兼容 OpenAI {error:{…}} 外壳。 */
+/** 从响应构造 ApiError，兼容 OpenAI {error:{…}} 外壳与数组信封 [{error:{…}}]。 */
 export function apiErrorFromResponse(response, payload, rawText) {
   const status = response?.status ?? 0;
   const body = payload ?? (rawText ? { raw: String(rawText).slice(0, 400) } : null);
-  const openai = body?.error;
+  // 数组信封：取第一个对象元素读字段，error.body 仍保留原始 payload（P3-43）
+  const env = Array.isArray(body) ? body.find((x) => x && typeof x === "object") ?? null : body;
+  const openai = env?.error;
   let message =
     (typeof openai === "string" ? openai : openai?.message) ??
-    body?.message ??
-    (typeof body === "string" ? body : "") ??
+    env?.message ??
+    (typeof env === "string" ? env : "") ??
     "";
   if (!message) message = `上游返回 HTTP ${status}`;
-  const type = (typeof openai === "object" && openai?.type) || body?.type || "";
-  const code = (typeof openai === "object" && String(openai?.code ?? "")) || String(body?.code ?? "");
+  const type = (typeof openai === "object" && openai?.type) || env?.type || "";
+  const code = (typeof openai === "object" && String(openai?.code ?? "")) || String(env?.code ?? "");
   const error = new ApiError(redact(String(message)), { status, type, code, body });
   // 响应头挂到错误上：429 的 retry-after / x-quota-* 仍可被调用方读取（R14）
   if (response?.headers) error.headers = response.headers;
@@ -177,7 +181,69 @@ export function apiErrorFromResponse(response, payload, rawText) {
   return error;
 }
 
-/** 小请求统一入口：带超时、统一错误、返回 headers 供配额读取。 */
+/** 小请求（/models、校验、额度）的 body 体积上限：超过即截断并按失败处理（P2-41）。 */
+export const MAX_BODY_BYTES = 4 * 1024 * 1024;
+
+/** 错误体上限：错误信封都是小 JSON，256 KiB 足够，异常大 body 不许无限缓冲（P2-45）。 */
+export const ERROR_BODY_MAX_BYTES = 256 * 1024;
+
+/**
+ * 限量读 body：reader 直读 + 字节上限，超限 cancel 上游流。
+ * 返回 {text, truncated, readError}——读取失败绝不静默成 ""（P2-40/P2-44）。
+ * relay 的错误体读取共用这一份，杜绝两处口径漂移。
+ */
+export async function readBodyLimited(response, cap = MAX_BODY_BYTES) {
+  const declared = Number(response?.headers?.get?.("content-length"));
+  if (Number.isFinite(declared) && declared > cap) {
+    try {
+      await response.body?.cancel?.();
+    } catch {
+      /* ignore */
+    }
+    return { text: "", truncated: true, readError: null };
+  }
+  if (typeof response?.body?.getReader !== "function") {
+    try {
+      return { text: await response.text(), truncated: false, readError: null };
+    } catch (e) {
+      return { text: "", truncated: false, readError: e };
+    }
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  let truncated = false;
+  let readError = null;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value?.byteLength ?? 0;
+      if (bytes > cap) {
+        truncated = true;
+        try {
+          await reader.cancel();
+        } catch {
+          /* ignore */
+        }
+        break;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    if (!truncated) text += decoder.decode();
+  } catch (e) {
+    readError = e;
+    try {
+      await reader.cancel();
+    } catch {
+      /* ignore */
+    }
+  }
+  return { text, truncated, readError };
+}
+
+/** 小请求统一入口：带超时、限量读 body、统一错误、返回 headers 供配额读取。 */
 export async function apiFetch(url, init = {}) {
   const { timeoutMs = VERIFY_TIMEOUT_MS, signal, headers, method = "GET", body, fetchImpl, dispatcher, proxy } = init;
   const finalSignal = timeoutSignal(timeoutMs, signal);
@@ -196,8 +262,24 @@ export async function apiFetch(url, init = {}) {
     if (isAbort(e) && signal?.aborted) throw abortError();
     throw new ApiError(`请求失败：${errorText(e)}`, { status: 0, cause: e });
   }
-  const text = await response.text().catch(() => "");
+  const { text, truncated, readError } = await readBodyLimited(response);
   const data = parseJson(text);
-  if (!response.ok) throw apiErrorFromResponse(response, data, text);
+  if (!response.ok) {
+    const err = apiErrorFromResponse(response, data, text);
+    if (readError || truncated) {
+      // 分类信息不可用要显式标注：调用方据此走 retryable，而不是拿空文案判额度/限流（P2-44）
+      err.bodyReadFailed = true;
+      if (!data) err.message = `上游返回 HTTP ${err.status}（响应体${truncated ? "超限截断" : "读取失败"}，分类信息不可用）`;
+    }
+    throw err;
+  }
+  // 200 但 body 断流/截断：绝不能当成功返回空数据（旧版 .catch(()=>"") 的头号灾难，P2-40）
+  if (readError) {
+    if (isAbort(readError) && signal?.aborted) throw abortError();
+    throw new ApiError(`上游响应体读取失败：${errorText(readError)}`, { status: 0, cause: readError });
+  }
+  if (truncated) {
+    throw new ApiError(`上游响应体超过 ${MAX_BODY_BYTES} 字节上限，已截断`, { status: 0 });
+  }
   return { status: response.status, headers: response.headers, data, text };
 }

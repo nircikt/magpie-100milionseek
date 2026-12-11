@@ -38,6 +38,9 @@ import {
   errorText,
   timeoutSignal,
   isQuotaExhaustedText,
+  parseJson,
+  readBodyLimited,
+  ERROR_BODY_MAX_BYTES,
 } from "./http.mjs";
 import { createTiming, tapStream } from "./timing.mjs";
 import { getUpstreamDispatcher, ensureUpstreamDispatcher } from "./pool.mjs";
@@ -613,34 +616,46 @@ export function createFetch(getAuth, opts = {}) {
       }
       if (res?.ok) break;
 
-      // 失败分支不需要保留 body，直接读 text（不 clone，省一次 tee）。
-      // 加 10s 上限：错误体挂住时不让槽位干等到 600s 总超时（P2-17）。
+      // 失败分支不需要保留 body，限量读 text（不 clone，省一次 tee）。
+      // 加 10s 上限：错误体挂住时不让槽位干等到 600s 总超时（P2-17）；
+      // 超时/超限必须 cancel 上游流，否则连接被占住（P2-45）；读取失败要标注，
+      // 不能拿空文案去判额度/限流（P2-44 同族）。
       let text = "";
+      let bodyReadFailed = false;
       try {
-        text = await Promise.race([
-          res.text().catch(() => ""),
+        const reading = readBodyLimited(res, ERROR_BODY_MAX_BYTES);
+        const raced = await Promise.race([
+          reading,
           new Promise((r) => {
-            const t = setTimeout(() => r(""), 10_000);
+            const t = setTimeout(() => r(null), 10_000);
             t?.unref?.();
           }),
         ]);
-      } catch {
-        /* ignore */
-      }
-      let parsed = null;
-      if (text) {
-        try {
-          parsed = JSON.parse(text);
-        } catch {
-          parsed = { raw: text.slice(0, 300) };
+        if (raced == null) {
+          bodyReadFailed = true;
+          try {
+            await res.body?.cancel?.();
+          } catch {
+            /* ignore */
+          }
+        } else {
+          text = raced.text;
+          bodyReadFailed = Boolean(raced.readError || raced.truncated);
         }
+      } catch {
+        bodyReadFailed = true;
       }
-      const err = new ApiError(parsed?.error?.message || parsed?.message || `HTTP ${res?.status}`, {
+      // parseJson 容 BOM；数组信封取第一个对象元素读字段（P3-42/P3-43 同族）
+      let parsed = parseJson(text);
+      if (!parsed && text) parsed = { raw: text.slice(0, 300) };
+      const env = Array.isArray(parsed) ? parsed.find((x) => x && typeof x === "object") ?? null : parsed;
+      const err = new ApiError(env?.error?.message || env?.message || `HTTP ${res?.status}`, {
         status: res?.status ?? 0,
-        code: parsed?.error?.code || parsed?.code || "",
-        type: parsed?.error?.type || parsed?.type || "",
+        code: env?.error?.code || env?.code || "",
+        type: env?.error?.type || env?.type || "",
         body: parsed,
       });
+      if (bodyReadFailed) err.bodyReadFailed = true;
       // 站点原始 retry-after 头挂到错误上：translateError 原样透传给宿主
       try {
         const ra = res?.headers?.get?.("retry-after");

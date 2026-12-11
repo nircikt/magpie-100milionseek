@@ -1,5 +1,53 @@
 # Changelog
 
+## 1.4.20（2026-12-12）— 第十七轮自检：响应体读取路径专项
+
+新角度专审「上游响应体怎么读」这一层：`http.apiFetch` 的小请求读取 + `relay.createFetch` 的错误体读取 +
+错误信封解析。共修 1×P2 数据级 + 2×P2 + 3×P3，全部带回车可复现的 before/after。
+
+### P2-40 200 响应 body 断流被吞成「成功但空数据」
+- `apiFetch` 旧写法 `await response.text().catch(() => "")`：上游发一半就断连时返回 `text=""`、`data=null`，
+  函数**正常 resolve**，调用方拿到一个 200 的空结果。
+- 实测（ReadableStream 发首段后 `error()`）：旧版 `{threw:false, status:200, data:null, textLen:0}`。
+- 影响：`/models` 目录刷新拿到空表仍会当成功缓存；额度探测拿到空 body 走 `buildUsage(null)` 得到空窗口——
+  全链路静默降级，无任何错误信号。
+- 修复：新增 `readBodyLimited()`（reader 直读 + 限量 + 失败上报），200 读取失败抛 `ApiError(status:0)`。
+
+### P2-41 小请求 body 无体积上限
+- 旧版 `response.text()` 全量物化：实测 8 MiB body 原样吃进内存（`textLen:8388608`）。
+- 修复：`MAX_BODY_BYTES = 4 MiB`；按 `content-length` 预检 + reader 累计字节双闸，超限 `cancel()` 上游流并按失败抛出。
+
+### P2-45 relay 错误体读取无上限、超时不 cancel
+- 旧版 `res.text().catch(() => "")` 配 10s `Promise.race`：超时分支只是让 race 落定，**上游流仍在被读**。
+- A/B 实测（同一假上游持续吐 64 KiB 块直到 6 MiB）：旧版拉取 **6,295,296 字节**、`cancelled:false`；
+  新版拉取 **327,880 字节**后 `cancel()`、`cancelled:true`。10s 内可被灌进数 GB。
+- 修复：错误体走同一 `readBodyLimited(res, ERROR_BODY_MAX_BYTES=256 KiB)`；超时分支显式 `res.body.cancel()`；
+  读取失败/截断在错误上打 `bodyReadFailed:true`。
+
+### P2-44 错误体读不到时丢掉上游分类信息且不告知
+- 旧版错误体读取失败 → `text=""` → `parsed=null` → `translateError` 只看到 `HTTP 429`，`isQuotaExhaustedText("")`
+  为假、`session_limit` 判据也拿不到 → 额度耗尽/槽位满全部退化成通用 429。
+- 实测：`apiFetch` 429 + 断流 → 旧版 `{status:429, message:"上游返回 HTTP 429"}`；新版
+  `{status:429, bodyReadFailed:true, message:"上游返回 HTTP 429（响应体读取失败，分类信息不可用）"}`。
+- 修复：`apiFetch` 与 relay 双处标注 `bodyReadFailed`，文案明示分类不可用（不是空字符串冒充正常文案）。
+
+### P3-42 parseJson 不容 UTF-8 BOM
+- 上游偶发带 BOM 的 JSON：`JSON.parse` 直接抛，错误体 `code`/`message` 全丢。实测旧版 `parseJson("\uFEFF{…}")=null`。
+- 修复：剥首字符 BOM（仅 U+FEFF）后再 parse；坏 JSON 仍返回 null。
+
+### P3-43 数组信封错误体丢字段
+- 上游错误体是 `[{error:{message,code}}]` 时，旧版 `body?.error` 为 undefined → message 退化成 `HTTP 401`、code 为空。
+  实测旧版 `{message:"上游返回 HTTP 401", code:""}`；新版 `{message:"invalid_api_key", code:"invalid_api_key"}`。
+- 修复：`apiErrorFromResponse` 与 relay 都先展开数组信封取首个对象元素；`error.body` 仍保留原始 payload。
+
+### 复核无问题
+- `timeoutSignal` 双路合成与监听器清理（1.4.9 修复在）、`isAbort`/`abortError` 语义、`redact` 五条规则、
+  `numberOrNull` 守卫、`maskKey`/`maskTail` 边界、`errorResponse`/`jsonResponse` 头处理、`apiFetch` 的 proxy/dispatcher 透传。
+- 覆盖缺口实测（脚本对全部 112 个 export 做真实引用扫描）：69 个零测试触达，其中 config.mjs 常量 45 个、
+  其余为内部工具；本轮新增 `tests/http.test.mjs` 覆盖 http.mjs 9 个此前零覆盖的导出。
+
+测试：+9（tests/http.test.mjs 全新文件），合计 **134/134 pass + CHECK PASS**。
+
 ## 1.4.19（2026-12-12）— 纠正 1.4.18 的两处交付缺陷
 
 1.4.18 发布时带着两个真实缺陷，本轮实测复现并修复（1.4.18 的「125/125」当时并不成立）。
