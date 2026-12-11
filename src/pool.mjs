@@ -9,7 +9,8 @@ import {
 } from "./config.mjs";
 
 let cachedPool;
-let poolProbed = false;
+let syncProbed = false;
+let asyncProbed = false;
 
 function buildAgent(undici) {
   const Agent = undici?.Agent;
@@ -34,8 +35,8 @@ function buildAgent(undici) {
  * @returns {object|undefined}
  */
 export function getUpstreamDispatcher() {
-  if (poolProbed) return cachedPool;
-  poolProbed = true;
+  if (syncProbed) return cachedPool;
+  syncProbed = true;
   try {
     // Bun 把 undici 作为内置模块；Node 18+ 也可 require("undici")（若已安装）
     const req = typeof require === "function" ? require : null;
@@ -47,20 +48,22 @@ export function getUpstreamDispatcher() {
   return cachedPool;
 }
 
-/** 异步版：宿主只支持 import() 时用（模型表 / 用量探测这类一次性请求）。 */
-export async function ensureUpstreamDispatcher() {
-  // 已经探过就别再 import 一次：package.json 是 type:module，Node 里 `require` 恒 undefined，
-  // 1.4.0 之前失败路径不置 poolProbed，于是**每个请求**都会再 await 一次失败的 import。
-  if (poolProbed) return cachedPool;
+/** 异步版：宿主只支持 import() 时用（模型表 / 用量探测这类一次性请求）。
+ *  P3-23：旧版用单个 poolProbed，同步 require 失败后置 true → 异步 import 被跳过，
+ *  Node ESM 下连接池永远建不起来。拆成 syncProbed / asyncProbed 各自独立。 */
+export async function ensureUpstreamDispatcher(importer) {
+  if (asyncProbed) return cachedPool;
   const sync = getUpstreamDispatcher();
-  if (sync) return sync;
+  if (sync) {
+    asyncProbed = true;
+    return sync;
+  }
+  asyncProbed = true;
   try {
-    const undici = await import("undici");
+    const undici = await (typeof importer === "function" ? importer("undici") : import("undici"));
     cachedPool = buildAgent(undici);
   } catch {
     cachedPool = undefined;
-  } finally {
-    poolProbed = true;
   }
   return cachedPool;
 }

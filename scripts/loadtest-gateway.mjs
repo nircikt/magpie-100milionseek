@@ -2,13 +2,27 @@
 // scripts/loadtest-gateway.mjs — 经 magpie 网关并发压测 hms provider（真机验证用）。
 // 用法：node scripts/loadtest-gateway.mjs [--n 8] [--port 3425] [--model hms/deepseek-v4.1-flash-free]
 // 只发最小请求（max_tokens 8），打印每个请求的状态/耗时/错误码，用于对照重试链是否生效。
+//
+// 1.4.16（P2-27）：--n 必须校验。旧版 Number() 直通，`--n 0` → 零请求却「合计 0/0 成功」exit 0
+// （假绿），`--n 1e9` → 一次性物化十亿个 Promise 直接 OOM。
 const argv = process.argv.slice(2);
 const argOf = (f, d) => {
   const i = argv.indexOf(f);
   return i >= 0 ? argv[i + 1] : d;
 };
-const N = Number(argOf("--n", "8"));
-const PORT = Number(argOf("--port", "3425"));
+const intArg = (flag, fallback, min, max) => {
+  const raw = argOf(flag, undefined);
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || raw === "" || n < min || n > max) {
+    console.error(`${flag} 必须是 ${min}..${max} 的整数（收到 ${JSON.stringify(raw)}）`);
+    process.exit(2);
+  }
+  return n;
+};
+
+const N = intArg("--n", 8, 1, 64);
+const PORT = intArg("--port", 3425, 1, 65_535);
 const MODEL = argOf("--model", "hms/deepseek-v4.1-flash-free");
 const URL = `http://127.0.0.1:${PORT}/v1/chat/completions`;
 

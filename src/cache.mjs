@@ -37,11 +37,11 @@ export function createTtlCache(opts = {}) {
       if (!entry) return null;
       return { value: entry.value, at: entry.at, age: Math.max(0, now() - entry.at) };
     },
-    /** 只在 staleMs 窗口内返回旧值，用于上游失败兜底。 */
+    /** 只在 staleMs 窗口内返回旧值，用于上游失败兜底；staleMs=0 表示不开启。 */
     getStale(key) {
       const entry = store.get(key);
       if (!entry) return null;
-      if (staleMs && now() - entry.at > staleMs) return null;
+      if (!staleMs || now() - entry.at > staleMs) return null;
       return entry.value;
     },
     set(key, value, at) {

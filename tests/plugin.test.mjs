@@ -1018,3 +1018,70 @@ test("Key 池：从 plugin-auth.json 只取本供应商的 hms- Key，去重，�
   assert.deepEqual(pool.candidates("hms-dddddd444444"), []);
 });
 
+// --- 第十四轮：连接池 / 缓存 / 压测脚本 ---
+
+test("P3-23 ensureUpstreamDispatcher：同步 require 失败后仍必须尝试异步 import（旧版被 syncProbed 卡死）", async () => {
+  // 用 query 拿一个全新的模块实例，避免与其它用例共享 syncProbed/asyncProbed
+  const mod = await import(`../src/pool.mjs?bust=${Date.now()}`);
+  assert.equal(mod.getUpstreamDispatcher(), undefined, "Node ESM 无 require，同步版应为 undefined");
+  assert.equal(mod.poolInfo().enabled, false);
+
+  class FakeAgent {
+    constructor(opts) {
+      this.opts = opts;
+    }
+  }
+  const specs = [];
+  const importer = async (spec) => {
+    specs.push(spec);
+    return { Agent: FakeAgent };
+  };
+  const d1 = await mod.ensureUpstreamDispatcher(importer);
+  assert.ok(d1 instanceof FakeAgent, "异步 import 必须真的被执行并造出 Agent");
+  assert.deepEqual(specs, ["undici"], "应当只 import 一次 undici");
+  assert.equal(mod.poolInfo().enabled, true, "poolInfo 必须反映已启用");
+  assert.equal(d1.opts.connections > 0, true, "Agent 必须带上连接数配置");
+
+  // 第二次调用不得重复 import（asyncProbed 生效）
+  const d2 = await mod.ensureUpstreamDispatcher(importer);
+  assert.equal(d2, d1);
+  assert.equal(specs.length, 1, "第二次调用不应再 import");
+});
+
+test("P3-24 getStale：staleMs=0 表示不开启兜底，必须返回 null（旧版反而永久返回旧值）", async () => {
+  const { createTtlCache } = await import("../src/cache.mjs");
+  const off = createTtlCache({ ttlMs: 1000, staleMs: 0, now: () => 10_000_000 });
+  off.set("k", "v", 0);
+  assert.equal(off.getStale("k"), null, "staleMs=0 时不得返回旧值");
+
+  const expired = createTtlCache({ ttlMs: 1000, staleMs: 500, now: () => 10_000_000 });
+  expired.set("k", "v", 0);
+  assert.equal(expired.getStale("k"), null, "超出 staleMs 窗口应返回 null");
+
+  const inWindow = createTtlCache({ ttlMs: 1000, staleMs: 5000, now: () => 10_000_000 });
+  inWindow.set("k", "v", 9_999_900);
+  assert.equal(inWindow.getStale("k"), "v", "窗口内应返回旧值");
+});
+
+test("P2-25 压测脚本不得读写生产健康账本，且必须校验参数/兜住半截响应", async () => {
+  const { readFileSync: rf } = await import("node:fs");
+  const { join: j, dirname: dn } = await import("node:path");
+  const { fileURLToPath: f2p } = await import("node:url");
+  const ROOT = j(dn(f2p(import.meta.url)), "..");
+  const benchKeys = rf(j(ROOT, "scripts", "bench-keys.mjs"), "utf8");
+  // 健康账本必须落在临时目录（否则压测的 429/200 会改写真实账号冷却）
+  assert.match(benchKeys, /healthFile:\s*/, "bench-keys 必须显式指定 healthFile");
+  assert.match(benchKeys, /tmpdir\(\)/, "bench-keys 的健康账本必须落在 tmpdir");
+  assert.match(benchKeys, /MAGPIE_AUTH_FILE/, "bench-keys 读 Key 必须与 key-pool 同源");
+  assert.match(benchKeys, /intArg\("--inflight"/, "bench-keys 必须校验 --inflight");
+  assert.match(benchKeys, /intArg\("--n"/, "bench-keys 必须校验 --n");
+
+  const benchDistinct = rf(j(ROOT, "scripts", "bench-distinct.mjs"), "utf8");
+  assert.match(benchDistinct, /res\.on\("error"/, "bench-distinct 必须处理 res error，否则永久挂起");
+  assert.match(benchDistinct, /没有 hms Key/, "bench-distinct 必须守卫空池");
+
+  const loadtest = rf(j(ROOT, "scripts", "loadtest-gateway.mjs"), "utf8");
+  assert.match(loadtest, /intArg\("--n"/, "loadtest-gateway 必须校验 --n，避免 0 请求假绿");
+  assert.match(loadtest, /intArg\("--port"/, "loadtest-gateway 必须校验 --port");
+});
+

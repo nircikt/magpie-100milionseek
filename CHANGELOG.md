@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.4.16（2026-12-12）— 第十四轮自检：连接池 + 缓存层 + 压测脚本
+
+全面复检 src/pool.mjs、src/cache.mjs、src/bulk-import.mjs、src/usage.mjs、src/relay.mjs、scripts/bench-*.mjs、scripts/loadtest-gateway.mjs，修复 2 个 P3 + 3 个 P2 缺陷（其中 P2-25 属数据破坏级）。
+
+### P3-23 pool.mjs Node ESM 连接池永远建不起来
+- `getUpstreamDispatcher()` 在 Node ESM（`typeof require === "undefined"`）下同步失败，但把 `poolProbed = true`。
+- `ensureUpstreamDispatcher()` 第一行 `if (poolProbed) return cachedPool` → 直接返回 undefined，异步 `import("undici")` 永远不执行。
+- A/B 实测（同一临时目录 + undici 可解析）：旧版 `after ensure = undefined → enabled=false`；新版 `after ensure = agent → enabled=true`。
+- 修复：拆成 `syncProbed` / `asyncProbed` 两个独立标志，同步失败不阻止异步再试；`ensureUpstreamDispatcher(importer)` 留出可注入的 import 口给回归测试。
+
+### P3-24 cache.mjs getStale staleMs=0 语义反转
+- `if (staleMs && now() - entry.at > staleMs) return null`：staleMs=0 时 `0 && ...` 为 falsy，跳过 return null → 返回旧值。
+- 语义应为「staleMs=0 = 不开启 stale 兜底」，实际变成「永久兜底」。
+- A/B 实测：旧版 `getStale(staleMs=0) = "v"`；新版 `= null`。
+- 修复：改为 `if (!staleMs || now() - entry.at > staleMs) return null`。
+
+### P2-25 bench-keys.mjs 压测直接读写生产账号健康账本（数据破坏）
+- `createKeyPool("hms")` 不传 `healthFile` → key-health 默认 `~/.config/magpie/100milionseek-health.json`（persist 默认开），且 `pool.health` 交给了 `createFetch`。
+- 于是压测的每个 429/401 都把真号写进冷却（quota 到次日 UTC 0 点、auth 6h），而**任一 200 走 markSuccess 会删掉该号真实的冷却记录**。
+- 实测机制：`markFailure(k,'quota',{resetAt:+1h})` → `isCooling=true`；随后 `markSuccess(k)` → 账本 `[]`、`isCooling=false`。脚本自己文档推荐的 `--n 24 --inflight 0` 就能把 18 把真号写成冷却，或抹掉已有冷却。
+- 修复：`healthFile` 强制落到 `tmpdir()/hms-bench-health-<pid>.json` 并在横幅打印；读 Key 与 key-pool 同源（`MAGPIE_AUTH_FILE`）；auth 读取加 try/catch（坏 JSON 不再抛栈）。
+
+### P2-26 bench-distinct.mjs 空池崩进程 / 半截响应挂死 / 参数不校验
+- `keys[i % keys.length]` 空池 → `undefined`，回调里 `key.slice(-4)` 抛 TypeError（uncaught，exit 1）。
+- 只监听 `res 'end'`：上游发完响应头就断时不 end 也不把错误交给 req → Promise 永不 settle，keepAlive agent 吊着事件循环。
+- `--mode` 不校验：`pinnedd` 静默按 spread 跑，两臂同模式，对照实验结论作废；`port: 443` 写死且只用 https，BASE 带端口/http 时打错地址。
+- 修复：`--mode` 白名单 + 空池/spread 单 Key 守卫；补 `res 'error'`/`'aborted'` 与一次性 settle 守卫；端口/协议按 URL 解析；`--n/--stagger` 整数校验；退出码按成功数给出。
+
+### P2-27 loadtest-gateway.mjs `--n 0` 零请求假绿
+- `N = Number(argOf("--n","8"))` 无下限：`--n 0` → rows=[] → `ok===N` 即 `0===0` → exit 0「合计 0/0 成功」；`--n 1e9` 一次性物化十亿 Promise 直接 OOM。
+- 修复：`--n` 限 1..64、`--port` 限 1..65535，非法即 exit 2 并给出提示。
+
+### 复核无问题的模块
+- bulk-import.mjs：解析/去重/截断/脱敏/标签提取全部正确。
+- usage.mjs：缓存键隔离/TTL/negative-cache/coalesce/stale 兜底正确。
+- relay.mjs：候选遍历/401/429 三分支/503 重试/session 退避 `ci--` 数学正确。
+- cache.mjs singleflight：settle 幂等 + 死 promise 防护正确。
+
+测试：+3（P3-23 用注入 importer 证明异步 import 真被执行且只执行一次；P3-24 staleMs=0/超窗/窗内三态；P2-25~27 三个脚本的隔离与校验守卫），合计 **117/117 pass** + CHECK PASS。
+
 ## 1.4.15（2026-12-12）— 第十三轮发布复核补充
 
 - 修正 package.json 的 test 命令与 README：CLI VM 回归需 `--experimental-vm-modules`，默认测试入口现在带 flag；漏 flag 时测试给出明确纠正命令。README 用例数更新为 114。
