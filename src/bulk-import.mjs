@@ -89,8 +89,11 @@ export function parseCredentialBlob(text, options = {}) {
     lineWithKey += 1;
     const label = labelFromLine(line, found) || defaultLabel;
 
-    for (const token of found) {
+    for (const rawToken of found) {
       totalTokens += 1;
+      // 全局正则会把紧贴 Key 的尾部 -/_ 分隔符吃进来（hms-abc123-备注 → hms-abc123-）：
+      // 剥掉尾部 [-_] 再校验，避免损坏号通过形态校验（P2-16）。
+      const token = rawToken.replace(/[-_]+$/, "");
       if (!KEY_RE.test(token)) {
         invalidShape += 1;
         errors.push({

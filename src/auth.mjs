@@ -10,7 +10,7 @@ import {
 } from "./config.mjs";
 import { keyFingerprint } from "./cache-key.mjs";
 import { isValidKey } from "./bulk-import.mjs";
-import { apiFetch, ApiError, errorText, maskKey } from "./http.mjs";
+import { apiFetch, ApiError, errorText, maskKey, numberOrNull } from "./http.mjs";
 
 export const looksApiKey = (v) => isValidKey(v);
 
@@ -25,20 +25,19 @@ export function uidOf(key) {
   return `hms-${keyFingerprint(key)}`;
 }
 
+// 与 usage.num 共用同一守卫（http.numberOrNull）：null/""/空白/布尔/数组一律 null，
+// 杜绝 Number(null)=0 伪造 0/0（P1-1），两份实现不再口径漂移。
+const quotaNum = numberOrNull;
+
 export function quotaFromHeaders(headers) {
   if (!headers) return null;
   const get = (name) => (typeof headers.get === "function" ? headers.get(name) : headers[name]);
-  const limit = Number(get(QUOTA_HEADERS.limit));
-  const used = Number(get(QUOTA_HEADERS.used));
-  const remaining = Number(get(QUOTA_HEADERS.remaining));
+  const limit = quotaNum(get(QUOTA_HEADERS.limit));
+  const used = quotaNum(get(QUOTA_HEADERS.used));
+  const remaining = quotaNum(get(QUOTA_HEADERS.remaining));
   const reset = get(QUOTA_HEADERS.reset);
-  if (![limit, used, remaining].some((n) => Number.isFinite(n))) return null;
-  return {
-    limit: Number.isFinite(limit) ? limit : null,
-    used: Number.isFinite(used) ? used : null,
-    remaining: Number.isFinite(remaining) ? remaining : null,
-    reset: reset || "",
-  };
+  if (limit == null && used == null && remaining == null) return null;
+  return { limit, used, remaining, reset: reset || "" };
 }
 
 /**
@@ -49,6 +48,8 @@ export function quotaFromHeaders(headers) {
 export async function verifyApiKey(apiKey, options = {}) {
   const key = typeof apiKey === "string" ? apiKey.trim() : "";
   if (!looksApiKey(key)) return { ok: false, reason: "Key 形态不合法" };
+  // 宿主已取消（登录框关闭/超时）：不再发校验请求（P2-12）
+  if (options.signal?.aborted) return { ok: false, reason: "已取消" };
 
   const base = (options.base || BASE).replace(/\/+$/, "");
   const url = `${base}${MODELS_PATH}`;
@@ -70,10 +71,10 @@ export async function verifyApiKey(apiKey, options = {}) {
         reason = "Key 无效或已失效（invalid_api_key）";
       } else if (e.status === 429) {
         // 配额耗尽也算有效 Key——只是当天没额度了，仍允许导入
-        return { ok: true, quota: quotaFromHeaders(e?.response?.headers ?? e?.headers), limited: true };
-      } else if (e.status === 0 || e.status >= 500) {
-        // 站点降级时 503/524/超时很常见（实测 24h 成功率 86%）：这不能说明 Key 坏了。
-        // 打个 retryable 标记，让调用方按「未验证」处理，而不是把健康 Key 当废号丢掉。
+        return { ok: true, quota: quotaFromHeaders(e?.headers), limited: true };
+      } else if (e.status === 0 || e.status >= 500 || e.status === 403 || e.status === 408) {
+        // 站点降级时 503/524/超时/WAF403 很常见（实测 24h 成功率 86%）：不能说明 Key 坏了。
+        // 打 retryable 标记，调用方据此保留原条目 / 提示重试，而不是把健康 Key 当废号丢掉（H7/H12）。
         return { ok: false, retryable: true, reason: `上游暂不可用（${reason}），Key 未验证` };
       }
     }
@@ -136,6 +137,8 @@ export async function keyOnlyLogin(inputs = {}, context = {}) {
     fetchImpl: context.fetchImpl,
     signal: context.signal,
     timeoutMs: context.timeoutMs,
+    // "direct" 归一成 Bun 的 proxy:false；空串不传（跟随 env）
+    proxy: context.proxy === "direct" ? false : context.proxy || undefined,
   });
   if (!result.ok) return failedAuth(result.reason);
   return successAuth(key, { label: inputs.label || context.defaultLabel, quota: result.quota });

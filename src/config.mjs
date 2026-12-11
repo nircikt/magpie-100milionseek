@@ -3,7 +3,7 @@
 
 export const PROVIDER = "hms";
 export const PROVIDER_NAME = "100 Million Seek";
-export const VERSION = "1.4.1";
+export const VERSION = "1.4.2";
 
 // ---- 上游端点（base 固定，不提供自定义入口）---------------------------------
 export const BASE = "https://100milionseek.top/v1";
@@ -107,7 +107,9 @@ export const UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
 
 // ---- 并发：站点硬限每账号 5 个并行，第 6 个 429 ------------------------------
 export const ACCOUNT_CONCURRENCY = 5;
-export const IMPORT_CONCURRENCY = 4;
+
+// ---- SSE 空闲看门狗：首字节后上游挂死时掐断流并释放槽位（0 = 关）-------------
+export const STREAM_IDLE_MS = 90_000;
 
 // ---- options（README「插件配置」表必须与这里一致）---------------------------
 export const DEFAULTS = {
@@ -128,6 +130,7 @@ export const DEFAULTS = {
   maxInflight: MAX_INFLIGHT, // 插件内在途请求上限（0 = 关掉并发闸）
   queueMaxWaitMs: QUEUE_MAX_WAIT_MS, // 排队超过这么久就放行（超发），避免被宿主掐断
   keyFailover: true, // 429 时在插件内换另一把 Key 重发（不依赖宿主轮转）
+  streamIdleMs: STREAM_IDLE_MS, // SSE 空闲看门狗：只有真实 data: 帧续期；0 = 关
 };
 
 export const CLAMP = {
@@ -142,6 +145,7 @@ export const CLAMP = {
   busyRetryBaseMs: [500, 30_000],
   maxInflight: [0, 64],
   queueMaxWaitMs: [0, 300_000],
+  streamIdleMs: [0, 600_000],
 };
 
 // 供应商 id 只能含小写字母、数字、连字符

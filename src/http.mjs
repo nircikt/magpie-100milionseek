@@ -147,6 +147,8 @@ export function apiErrorFromResponse(response, payload, rawText) {
   const type = (typeof openai === "object" && openai?.type) || body?.type || "";
   const code = (typeof openai === "object" && String(openai?.code ?? "")) || String(body?.code ?? "");
   const error = new ApiError(redact(String(message)), { status, type, code, body });
+  // 响应头挂到错误上：429 的 retry-after / x-quota-* 仍可被调用方读取（R14）
+  if (response?.headers) error.headers = response.headers;
   if (status === 401 || (status === 403 && /invalid_api_key|authentication/i.test(`${code} ${message}`))) {
     error.signIn = "expired";
   }

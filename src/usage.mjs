@@ -3,15 +3,15 @@
 // 并发调用走 singleflight，上游失败时退回上次成功的旧值（stale-while-error），
 // 避免把「暂时取不到额度」这种可容忍状态升级成 Magpie UI 的超时错误。
 import { QUOTA_HEADERS, QUOTA_WINDOW_MS, USAGE_TIMEOUT_MS, USAGE_STALE_MS, MODELS_PATH } from "./config.mjs";
-import { apiFetch, errorText, ApiError } from "./http.mjs";
+import { apiFetch, errorText, ApiError, numberOrNull } from "./http.mjs";
 import { apiKeyOf } from "./auth.mjs";
 import { keyFingerprint } from "./cache-key.mjs";
 import { createTtlCache, singleflight } from "./cache.mjs";
 
-function num(v) {
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-}
+// 只认有限 number 与非空白数字串（含千分位逗号）；null/""/空白/布尔/数组/对象一律 null。
+// Number(null/""/false/[])=0 会骗过 isFinite，把「没报的额度」伪造成 0（P1-1）。
+// 与 auth.quotaNum 共用同一守卫（http.numberOrNull），杜绝两份实现口径漂移。
+const num = numberOrNull;
 
 function readQuota(headers) {
   if (!headers || typeof headers.get !== "function") return null;
@@ -54,7 +54,7 @@ export function buildUsage(quota) {
         amount,
         limit,
         resetsAt,
-        span: QUOTA_WINDOW_MS,
+        span: QUOTA_WINDOW_MS / 1000, // 宿主契约 span 单位是秒（P2-6）
         unit: "token",
         display: amount != null && limit != null
           ? `${amount.toLocaleString()} / ${limit.toLocaleString()} tokens${remainingText ? " · " + remainingText : ""}`
@@ -64,20 +64,48 @@ export function buildUsage(quota) {
   };
 }
 
-export function usageError(error) {
-  return { plan: "100 Million Seek", windows: [], error: errorText(error) };
+export function usageError(error, signIn = "kept") {
+  return { plan: "100 Million Seek", windows: [], error: errorText(error), signIn };
 }
 
-// ---- 进程内共享缓存 ---------------------------------------------------------
+/** 额度耗尽窗口：used=100% 让宿主把账号排到队尾（P1-2）；limit 取上次成功值，缺则省略。 */
+export function exhaustedUsage(limit, resetsAt) {
+  const lim = num(limit);
+  return {
+    plan: "100 Million Seek · 每日额度",
+    windows: [
+      {
+        name: "每日 Token 额度（UTC）",
+        used: 100,
+        remaining: 0,
+        ...(lim != null ? { amount: lim, limit: lim } : {}),
+        ...(resetsAt != null ? { resetsAt } : {}),
+        span: QUOTA_WINDOW_MS / 1000,
+        unit: "token",
+        display: lim != null ? `${lim.toLocaleString()} / ${lim.toLocaleString()} tokens · 0 tokens left` : "今日额度已耗尽",
+      },
+    ],
+  };
+}
+
+// ---- 进程内共享缓存（挂 globalThis，跨模块实例共享，P1-5）--------------------
 // 存 24h，实际新鲜度由调用方的 ttlMs 判定；stale 窗口用于失败兜底。
-const usageStore = createTtlCache({ ttlMs: 24 * 60 * 60_000, staleMs: USAGE_STALE_MS });
-const usageInflight = new Map();
+const SHARED = (globalThis[Symbol.for("magpie-100milionseek.usage.v1")] ??= {
+  store: createTtlCache({ ttlMs: 24 * 60 * 60_000, staleMs: USAGE_STALE_MS }),
+  inflight: new Map(),
+  fail: new Map(), // cacheKey -> {at, value}：失败 5s 负缓存（P2-9）
+});
+const usageStore = SHARED.store;
+const usageInflight = SHARED.inflight;
+const usageFail = SHARED.fail;
+const USAGE_FAIL_TTL_MS = 5_000;
 
 export const usageStats = { hit: 0, miss: 0, upstream: 0, coalesced: 0, stale: 0, error: 0 };
 
 export function resetUsageCache() {
   usageStore.clear();
   usageInflight.clear();
+  usageFail.clear();
   for (const k of Object.keys(usageStats)) usageStats[k] = 0;
 }
 
@@ -97,7 +125,8 @@ export function createUsage(getAuth, opts = {}) {
   const timeoutMs = Math.max(500, Number(opts.timeoutMs) || USAGE_TIMEOUT_MS);
   const now = opts.now || Date.now;
 
-  return async function usage() {
+  return async function usage(callOpts = {}) {
+    const callSignal = callOpts?.signal ?? opts.signal;
     let auth;
     try {
       auth = await getAuth();
@@ -113,6 +142,19 @@ export function createUsage(getAuth, opts = {}) {
       usageStats.hit += 1;
       return fresh.value;
     }
+    // 失败 5s 负缓存：上游抖动时 GUI 轮询不再每次都打上游（P2-9）
+    const failed = usageFail.get(cacheKey);
+    if (failed && now() - failed.at < USAGE_FAIL_TTL_MS) {
+      usageStats.hit += 1;
+      return failed.value;
+    }
+
+    const signInOf = (e) =>
+      e?.signIn === "expired" || e?.status === 401 ? "expired" : "kept";
+    const rememberFail = (value) => {
+      usageFail.set(cacheKey, { at: now(), value });
+      return value;
+    };
 
     const pending = usageInflight.has(cacheKey);
     try {
@@ -129,7 +171,7 @@ export function createUsage(getAuth, opts = {}) {
           const res = await apiFetch(`${base}${MODELS_PATH}`, {
             method: "GET",
             timeoutMs,
-            signal: opts.signal,
+            signal: callSignal,
             fetchImpl: opts.fetchImpl,
             dispatcher: opts.dispatcher,
             proxy: opts.proxy,
@@ -137,39 +179,39 @@ export function createUsage(getAuth, opts = {}) {
           });
           const value = buildUsage(quotaOf(res));
           usageStore.set(cacheKey, value);
+          usageFail.delete(cacheKey);
           usageStats.upstream += 1;
           return value;
         } catch (e) {
-          if (e instanceof ApiError && e.status === 429) {
-            // 额度耗尽也算读到：remaining=0
-            const value = buildUsage({
-              remaining: 0,
-              used: 0,
-              limit: 100_000_000,
-              resetsAt: now() + QUOTA_WINDOW_MS,
-            });
-            usageStore.set(cacheKey, value);
+          const quotaLike = /daily|quota|token|exceeded|limit_reached/i.test(
+            `${e?.code ?? ""} ${e?.message ?? ""}`,
+          );
+          if (e instanceof ApiError && e.status === 429 && quotaLike) {
+            // 额度耗尽：used=100% 让宿主排队尾；limit 取上次成功值，缺则省略（P1-2）
+            const lastGood = usageStore.getStale(cacheKey);
+            const lastLimit = lastGood?.windows?.[0]?.limit;
+            const value = exhaustedUsage(lastLimit, now() + QUOTA_WINDOW_MS);
             usageStats.upstream += 1;
-            return value;
+            return rememberFail(value); // 短 TTL，不当成功钉 5 分钟
           }
-          // 上游抖动 / 超时：只要还有上次成功的值就继续用，绝不让 UI 变红
+          // 上游抖动 / 超时：有旧值继续用，绝不让 UI 变红；都带上 signIn（P2-9）
           const stale = usageStore.getStale(cacheKey);
           if (stale) {
             usageStats.stale += 1;
-            return stale;
+            return rememberFail(stale);
           }
           usageStats.error += 1;
-          return usageError(e);
+          return rememberFail(usageError(e, signInOf(e)));
         }
       });
     } catch (e) {
       const stale = usageStore.getStale(cacheKey);
       if (stale) {
         usageStats.stale += 1;
-        return stale;
+        return rememberFail(stale);
       }
       usageStats.error += 1;
-      return usageError(e);
+      return rememberFail(usageError(e, signInOf(e)));
     }
   };
 }

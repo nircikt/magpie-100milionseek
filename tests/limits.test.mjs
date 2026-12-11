@@ -212,18 +212,28 @@ test("超时 / 连接失败：翻成 504 + retry-after（不是 500）", async (
   assert.equal(res.headers.get("retry-after"), "5");
 });
 
-test("生成类端点（/systemone）走长超时，不再被 15s 判死", async () => {
+test("生成类端点（/systemone）走长超时，非生成类走短超时（断言真实超时值）", async () => {
   const { createFetch } = _internal;
-  const seenSignals = [];
-  const fakeFetch = async (url, init = {}) => {
-    seenSignals.push(init?.signal);
-    return ok200();
+  const { CHAT_TIMEOUT_MS, VERIFY_TIMEOUT_MS } = await import("../src/config.mjs");
+  // 旧断言只看 t=0 时 signal.aborted===false —— 恒真，证明不了超时长度（假绿）。
+  // 现在截获 AbortSignal.timeout 的实参，直接断言选用的超时值。
+  const seen = [];
+  const orig = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => {
+    seen.push(ms);
+    return orig(ms);
   };
-  const fetchFn = createFetch(() => authBody(KEY_A), { fetchImpl: fakeFetch });
-  await fetchFn("https://100milionseek.top/v1/systemone", { method: "POST", body: "{}" });
-  // 长超时的 signal 不会在 15s 之前 abort；这里只断言请求发得出去且没有立刻 abort
-  assert.equal(seenSignals.length, 1);
-  assert.equal(seenSignals[0]?.aborted, false);
+  try {
+    const fakeFetch = async () => ok200();
+    const fetchFn = createFetch(() => authBody(KEY_A), { fetchImpl: fakeFetch });
+    await fetchFn("https://100milionseek.top/v1/systemone", { method: "POST", body: "{}" });
+    assert.deepEqual(seen, [CHAT_TIMEOUT_MS], "/systemone 必须用长超时（600s），不是 15s");
+    seen.length = 0;
+    await fetchFn("https://100milionseek.top/v1/dashboard/billing/usage", { method: "GET" });
+    assert.deepEqual(seen, [VERIFY_TIMEOUT_MS], "非生成类端点用短超时（15s）");
+  } finally {
+    AbortSignal.timeout = orig;
+  }
 });
 
 test("模型表：judge 条目即使缺 endpoint 字段也被硬过滤", () => {

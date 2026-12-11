@@ -63,6 +63,8 @@ export function createKeyHealth(opts = {}) {
   /** @type {Record<string,{until:number,kind:string,fails:number,at:number}>} */
   let state = null;
   let stateAt = 0;
+  // 成功清除墓碑：merge-on-save 不得把本实例刚 markSuccess 清掉的旧失败记录从磁盘复活
+  const cleared = new Map(); // fp -> 清除时刻
 
   const load = () => {
     // 3s 一次的软刷新：人工删掉/改写账本文件、或 doctor/CLI 另起进程写的状态，
@@ -95,10 +97,37 @@ export function createKeyHealth(opts = {}) {
     if (!persist) return;
     try {
       mkdirSync(dirname(file), { recursive: true });
-      const tmp = `${file}.tmp`;
-      writeFileSync(tmp, JSON.stringify(load(), null, 2), "utf8");
+      // 写前重读磁盘并按指纹合并（until 取 max）：多实例/多进程并发写不再整份覆盖丢键（P2-14）
+      const merged = { ...load() };
+      try {
+        const disk = JSON.parse(readFileSync(file, "utf8"));
+        if (disk && typeof disk === "object" && !Array.isArray(disk)) {
+          for (const [fp, rec] of Object.entries(disk)) {
+            const until = toMs(rec?.until) ?? 0;
+            if (until <= now()) continue;
+            // 本实��已成功清除、且磁盘记录是清除前的旧失败 → 不复活
+            const clearAt = cleared.get(fp);
+            if (clearAt != null && (Number(rec?.at) || 0) <= clearAt) continue;
+            const cur = merged[fp];
+            if (!cur || until > cur.until) {
+              merged[fp] = {
+                until,
+                kind: String(rec?.kind || "unknown"),
+                fails: Math.max(1, Number(rec?.fails) || 1),
+                at: Number(rec?.at) || now(),
+              };
+            }
+          }
+        }
+      } catch {
+        /* 磁盘读不到就用内存态 */
+      }
+      // 唯一 tmp 名：固定 .tmp 会被并发写互踩（rename 竞态）
+      const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      writeFileSync(tmp, JSON.stringify(merged, null, 2), "utf8");
       renameSync(tmp, file);
-      stateAt = now(); // 刚写下去的内容就是最新态，不用马上再读一遍
+      state = merged;
+      stateAt = now();
     } catch {
       /* 写盘失败不影响请求链路 */
     }
@@ -126,13 +155,15 @@ export function createKeyHealth(opts = {}) {
     const t = now();
     const fixed = COOLDOWN_MS[kind] ?? COOLDOWN_MS.busy;
     if (kind === "quota") {
+      // 站点按 UTC 日重置：冷却封顶到次日零点，远未来 reset_at 不会把号锁 260 年（P2-15）
+      const cap = nextUtcMidnight(t);
       const reset = toMs(resetAt);
-      if (reset && reset > t) return reset;
+      if (reset && reset > t) return Math.min(reset, cap);
       const fromRetry = Number(retryAfterSec);
       if (Number.isFinite(fromRetry) && fromRetry > 0) {
-        return Math.min(t + fromRetry * 1000, nextUtcMidnight(t));
+        return Math.min(t + fromRetry * 1000, cap);
       }
-      return nextUtcMidnight(t);
+      return cap;
     }
     const fromRetry = Number(retryAfterSec);
     if (kind === "busy" && Number.isFinite(fromRetry) && fromRetry > 0) {
@@ -168,6 +199,7 @@ export function createKeyHealth(opts = {}) {
     markSuccess(key) {
       const fp = fingerprint(key);
       const s = load();
+      cleared.set(fp, now());
       if (s[fp]) {
         delete s[fp];
         save();

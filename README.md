@@ -166,7 +166,8 @@ node scripts/bench-keys.mjs --n 24 --inflight 0   # 等价 1.3.4（无闸）
 （2026-11-26 查二进制里的 `MAGPIE_ONLY` 常量表），所以 1.3.1 起插件自己读
 `plugin-auth.json` 里同供应商的 `hms-` Key 池，429 时用另一把 Key 原样重发同一请求
 （body 必须可重放；流式 body 不换号）。宿主看到的是换号后的真实结果，不是 429。
-两次换号都不行才把 429 返回，并照旧带上 `x-magpie-failover` 标记。
+两次换号都不行才把 429 返回。1.4.2 起不再发宿主根本不认的 `x-magpie-failover` 死头；
+额度耗尽的 429 错误体带「余额不足」措辞，命中宿主 brokeWords，由宿主自己的轮转切账号。
 
 - `keyFailover: false` 可关掉（只留同账号重试）；`sessionRetry: 0` 可关掉退避重试。
 - 池子读盘有 30s 缓存，不进请求热路径；`plugin-auth.json` 里改完账号最多等 30s 生效。
@@ -199,7 +200,7 @@ Magpie 的 auth hook **没有** `import` 字段，宿主不会调用它做批量
 ## 安装插件
 
 ```bash
-magpie plugin add cat-clash/magpie-100milionseek
+magpie plugin add nircikt/magpie-100milionseek
 ```
 
 或本地目录：
@@ -211,7 +212,7 @@ magpie plugin add ./magpie-100milionseek
 从 GitHub 完整地址也可：
 
 ```bash
-magpie plugin add https://github.com/cat-clash/magpie-100milionseek
+magpie plugin add https://github.com/nircikt/magpie-100milionseek
 ```
 
 装好后 Magpie 里会出现供应商 `100 Million Seek`；`magpie plugin login hms` 可用单 Key 登录（会走在线校验）。
@@ -290,7 +291,7 @@ bun cli/import-keys.mjs --dry-run keys.txt
 {
   "plugins": [
     {
-      "spec": "cat-clash/magpie-100milionseek",
+      "spec": "nircikt/magpie-100milionseek",
       "options": {
         "providerId": "",             // 空=hms；改了要用 --provider 同步给 CLI
         "maxConcurrency": 5,          // 每账号并发，站点硬限 5
@@ -298,7 +299,7 @@ bun cli/import-keys.mjs --dry-run keys.txt
         "usageTimeoutMs": 6000,       // 额度探测超时，必须比 Magpie UI 超时短
         "liveModelList": true,        // 在线刷新模型表
         "modelListTtlMs": 3600000,
-        "importMax": 200,             // auth.import 内部上限（CLI 单列写 1000）
+        "importMax": 200,             // GUI 批量粘贴解析上限（宿主无 import hook；CLI 单列写 1000）
         "keyLabel": "",               // 单 Key 登录默认备注
         "debugTiming": false,         // 打开后 stderr 打一行 [hms] 耗时（TTFB/总耗时）
         "proxy": "",                  // ""=跟环境变量；"direct"=强制直连；或 "http://127.0.0.1:7897"
@@ -308,7 +309,8 @@ bun cli/import-keys.mjs --dry-run keys.txt
         "busyRetryBaseMs": 2000,      // 503 退避基准，按 2s→4s→8s 翻倍
         "maxInflight": 8,             // 插件内在途请求上限（0=关闸）。站点饱和阈值实测 10~24 并发
         "queueMaxWaitMs": 45000,      // 排队超过就放行（超发）—— 守在闸里等会被宿主掐断
-        "keyFailover": true           // 429 时插件内换另一把 Key 重发（不依赖宿主轮转）
+        "keyFailover": true,          // 429 时插件内换另一把 Key 重发（不依赖宿主轮转）
+        "streamIdleMs": 90000         // SSE 空闲看门狗：只有真实 data: 帧续期，挂死掐断并放槽（0=关）
       }
     }
   ]
@@ -359,7 +361,7 @@ CLI 导入同理：`bun cli/import-keys.mjs --direct keys.txt` 或 `--proxy http
   1 个号是 520M），响应头 `x-quota-limit / used / remaining / reset`。
 - 额度窗口按 Magpie 契约上报：`used` 是**百分比**（0–100），绝对用量走 `amount` + `limit`，`display` 直接显示剩余 token（如 `626,038 / 100,000,000 tokens · 99,373,962 tokens left`）。用量很小时会正确显示接近 0%（而不是把绝对数误当百分比显示成「剩余 0%」）。
 - 每账号并发上限 **5**；第 6 个请求站点返回 `429 session_limit_reached`，本插件标记退避。
-- 日额度耗尽 `429 daily_quota_exceeded`：本插件标记 `x-magpie-failover`，让 Magpie 自动切到下一个账号。
+- 日额度耗尽 `429 daily_quota_exceeded`：���件内先换 Key 重发；全败才透出 429，错误体带「余额不足」措辞命中宿主 brokeWords，由 Magpie 自动切到下一个账号（1.4.2 起不再发宿主不认的 `x-magpie-failover` 死头）。额度卡片同时把该账号报成 `used:100%` 排队尾。
 - `bun` 才能跑 Magpie 插件；CLI 用 `bun` 或 Node 20+ 均可（`node:test` 风格测试两者兼容）。
 
 ---

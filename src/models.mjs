@@ -10,7 +10,6 @@ import {
   MODEL_OUTPUT,
   MODEL_LABELS,
   CHAT_ENDPOINT_RE,
-  PROVIDER_NAME,
   MODEL_LIST_TTL_MS,
   MODEL_LIST_TIMEOUT_MS,
 } from "./config.mjs";
@@ -32,13 +31,21 @@ export function modelEntry(id, live = {}) {
     1,
     Number(live.max_output_tokens) || Number(live.limit?.output) || MODEL_OUTPUT,
   );
+  // 能力按 2026-12-11 活体实测声明：上游收图（1×1 红图答对）且会推理（reasoning_content 在场）。
+  // 旧版 reasoning/attachment=false 是低报，靠宿主 models.dev 投票才补对（P2-7）。
+  const INPUT = { text: true, image: true, audio: false, video: false, pdf: false };
+  const OUTPUT = { text: true, image: false, audio: false, video: false, pdf: false };
   return {
     id,
     name,
     limit: { context, output },
-    tool_call: true,
-    reasoning: false,
-    attachment: false,
+    tool_call: true, // config 静态顶层拼写
+    toolcall: true, // provider.models 动态顶层拼写（两处都写，防静默关工具）
+    reasoning: true,
+    attachment: true,
+    free: true, // 厂商免费档（模型 id 自带 -free，站点文档声明每日免费额度）
+    modalities: { input: ["text", "image"], output: ["text"] },
+    capabilities: { reasoning: true, attachment: true, toolcall: true, input: { ...INPUT }, output: { ...OUTPUT } },
     cost: {
       input: Number(live.cost?.input) || 0,
       output: Number(live.cost?.output) || 0,
@@ -81,6 +88,7 @@ export function parseModelList(data, opts = {}) {
   for (const m of list) {
     const id = typeof m === "string" ? m : m?.id;
     if (typeof id !== "string" || !id) continue;
+    if (id === "__proto__" || id === "constructor" || id === "prototype") continue; // 原型名 id 跳过（P3）
     // 硬兜底：judge 模型即便上游不再下发 endpoint 字段，也绝不能进 chat 模型表
     // （选中它必然 400 wrong_endpoint，用户只会觉得「供应商坏了」）。
     if (chatOnly && id === JUDGE_MODEL) continue;
@@ -116,10 +124,18 @@ export async function fetchModelTable(options = {}) {
   }
 }
 
-// ---- 进程内单例缓存 ---------------------------------------------------------
+// ---- 进程内单例缓存（挂 globalThis，跨模块实例共享，P1-5）-------------------
 // 存 24h 原始条目，TTL 由调用方按 options.modelListTtlMs 判断，故一份缓存可服务多种 TTL。
-const modelStore = createTtlCache({ ttlMs: 24 * 60 * 60_000, staleMs: 24 * 60 * 60_000 });
-const modelInflight = new Map();
+const SHARED = (globalThis[Symbol.for("magpie-100milionseek.models.v1")] ??= {
+  store: createTtlCache({ ttlMs: 24 * 60 * 60_000, staleMs: 24 * 60 * 60_000 }),
+  inflight: new Map(),
+  failAt: new Map(), // cacheKey -> 上次失败时刻：30s 退避（P2-8）
+  lastTable: null,
+});
+const modelStore = SHARED.store;
+const modelInflight = SHARED.inflight;
+const modelFailAt = SHARED.failAt;
+const MODEL_FAIL_BACKOFF_MS = 30_000;
 
 /** 测试与 README 共用的计数口径。 */
 export const modelTableStats = { hit: 0, miss: 0, upstream: 0, coalesced: 0, stale: 0 };
@@ -127,7 +143,8 @@ export const modelTableStats = { hit: 0, miss: 0, upstream: 0, coalesced: 0, sta
 export function resetModelTableCache() {
   modelStore.clear();
   modelInflight.clear();
-  lastTable = null;
+  modelFailAt.clear();
+  SHARED.lastTable = null;
   modelTableStats.hit = 0;
   modelTableStats.miss = 0;
   modelTableStats.upstream = 0;
@@ -150,6 +167,12 @@ export async function cachedModelTable(options = {}) {
   if (fresh && fresh.age < ttlMs) {
     modelTableStats.hit += 1;
     return { table: fresh.value, cached: true, ageMs: fresh.age };
+  }
+  // 失败 30s 退避：上游挂时不再每次 models() 都白打一次 4s 超时（P2-8）
+  const failedAt = modelFailAt.get(key) || 0;
+  if (failedAt && Date.now() - failedAt < MODEL_FAIL_BACKOFF_MS) {
+    const stale = modelStore.getStale(key);
+    return { table: stale ?? null, cached: true, stale: Boolean(stale), fellBack: !stale };
   }
 
   const already = modelInflight.size > 0 && modelInflight.has(key);
@@ -177,17 +200,19 @@ export async function cachedModelTable(options = {}) {
     });
     if (table) {
       modelStore.set(key, table);
+      modelFailAt.delete(key);
       setPeekModelTable(table);
       modelTableStats.upstream += 1;
       return { table, cached: false };
     }
-    // 上游挂了：只要还有旧值就继续用，模型列表不该因此变空
+    // 上游挂了：记失败时刻进 30s 退避；有旧值继续用，模型列表不该因此变空
+    modelFailAt.set(key, Date.now());
     const stale = modelStore.getStale(key);
     if (stale) {
       modelTableStats.stale += 1;
       return { table: stale, cached: true, stale: true, ageMs: modelStore.peek(key)?.age ?? 0 };
     }
-    return { table: null, cached: false };
+    return { table: null, cached: false, fellBack: true };
   });
 }
 
@@ -214,17 +239,26 @@ export function mergeModelTables(staticTable, liveTable, previous = {}) {
   return merged;
 }
 
-export const providerIdentity = { name: PROVIDER_NAME };
-
 /**
  * 同步窥一眼最近一次成功刷到的模型表（可能是旧值），拿不到返回 null。
  * loader 里的 GET /models 用它，避免为了一个本地应答去等网络。
  */
-let lastTable = null;
 export function peekModelTable() {
-  return lastTable;
+  return SHARED.lastTable;
 }
 /** 由 cachedModelTable 成功后写入；供 relay 的本地 /models 应答使用。 */
 export function setPeekModelTable(table) {
-  if (table && typeof table === "object") lastTable = table;
+  if (table && typeof table === "object") SHARED.lastTable = table;
+}
+
+/** 给回退表打 magpie.fellBack 标记：宿主据此知道它不是权威目录、按失败 TTL 重试（P2-8）。 */
+export function markFellBack(table) {
+  if (table && typeof table === "object") {
+    try {
+      Object.defineProperty(table, Symbol.for("magpie.fellBack"), { value: true, enumerable: false });
+    } catch {
+      /* 冻结对象打不上就算了 */
+    }
+  }
+  return table;
 }

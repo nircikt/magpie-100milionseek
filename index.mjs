@@ -50,7 +50,9 @@ import { createGate } from "./src/limit.mjs";
  * 宿主可能对同一个 provider 多次调用插件工厂（历史上见过「每个账号一次 loader」的形态），
  * 闸必须跨实例共享 —— 否则 18 个实例各 8 个槽位 = 144 并发，等于没闸。
  */
-const sharedGates = new Map();
+// 挂 globalThis：宿主同进程可加载多份模块实例（网关/GUI 双副本，陷阱 #90），
+// 模块级 Map 会让每份实例各持一个闸 → 8×N 并发等于没闸（P1-5）。
+const sharedGates = (globalThis[Symbol.for("magpie-100milionseek.gates.v1")] ??= new Map());
 function sharedGateFor(providerId, limit) {
   const n = Math.trunc(Number(limit) || 0);
   if (n <= 0) return null;
@@ -70,6 +72,7 @@ import {
   mergeModelTables,
   cachedModelTable,
   peekModelTable,
+  markFellBack,
   parseModelList,
   isChatModel,
 } from "./src/models.mjs";
@@ -78,6 +81,9 @@ import { redact } from "./src/http.mjs";
 import { getUpstreamDispatcher, ensureUpstreamDispatcher, poolInfo } from "./src/pool.mjs";
 
 function clampInt(value, min, max, fallback) {
+  // 宿主未配置的数字选项可能是 ""：Number("")=0 会骗过 isFinite，把 maxInflight/sessionRetry
+  // 静默降到 0（关闸/关重试）。空串/null/undefined 一律回退默认（P2-1，陷阱 #95）。
+  if (value == null || (typeof value === "string" && value.trim() === "")) return fallback;
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, Math.floor(n)));
@@ -161,6 +167,13 @@ function readOptions(raw = {}) {
     ),
     // 429 时插件内换 Key 重发（不依赖宿主是否认识 x-magpie-failover）
     keyFailover: raw.keyFailover !== false,
+    // SSE 空闲看门狗（0 = 关）：上游挂死时掐断流并释放并发槽位
+    streamIdleMs: clampInt(
+      raw.streamIdleMs,
+      CLAMP.streamIdleMs[0],
+      CLAMP.streamIdleMs[1],
+      DEFAULTS.streamIdleMs
+    ),
   };
 }
 
@@ -192,7 +205,7 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
   // 429 换号用的 Key 池：读 Magpie 登录态文件，按 provider 取同站的其他 hms- Key。
   // 只在插件工厂构造一次；读盘有 30s 缓存，不进请求热路径。
   // 1.3.3：池子带健康账本（key-health），冷却中的账号会被排到最后。
-  const keyPool = opts.keyFailover ? createKeyPool(provider, { healthFile: opts.healthFile }) : null;
+  const keyPool = opts.keyFailover ? createKeyPool(provider) : null;
   const fallbackKeysFor = (currentKey) => keyPool?.candidates(currentKey) ?? [];
 
   // 1.4.0：插件内总并发闸（进程级单例，18 个账号共享这 8 个槽位）。
@@ -222,6 +235,7 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
         keyFailover: opts.keyFailover,
         fallbackKeys: fallbackKeysFor,
         health: keyPool?.health,
+        streamIdleMs: opts.streamIdleMs,
       });
       fetchCache.set(getAuth, sharedFetch);
     }
@@ -265,8 +279,14 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
             validate: (v) => (isValidKey(v) ? true : "Key 应以 hms- 开头（至少 6 位）"),
           },
         ],
-        async authorize(inputs = {}) {
-          const result = await keyOnlyLogin(inputs, { defaultLabel: opts.keyLabel });
+        async authorize(inputs = {}, callOpts = {}) {
+          const result = await keyOnlyLogin(inputs, {
+            defaultLabel: opts.keyLabel,
+            // 代理策略与取消信号透传：direct/自定义代理下登录不再走错出口，
+            // 宿主取消登录时校验请求立刻中断（P2-12）
+            proxy: opts.proxy,
+            signal: callOpts?.signal ?? inputs?.signal,
+          });
           if (result.type === "success") {
             log(`账号已登录：${accountLabelOf(result.key, result.metadata?.label)}`);
           }
@@ -283,8 +303,8 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
       };
     },
 
-    async usage(getAuth) {
-      const base = await usageFor(getAuth)();
+    async usage(getAuth, _provider, callOpts = {}) {
+      const base = await usageFor(getAuth)({ signal: callOpts?.signal });
       // 1.3.3：把账号池概览拼进 plan 文案（宿主只显示这一个字段），
       // 让用户一眼看到「18 把里还有几把能用」，而不用去翻 CLI。
       // 1.4.0：**不能就地改** base —— cache.mjs 缓存的是同一个对象，改一次就多挂一段
@@ -344,15 +364,15 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
 
   const providerHook = {
     id: provider,
-    async models(providerCfg, { auth } = {}) {
+    async models(providerCfg, { auth, signal } = {}) {
       const staticTable = staticModelTable();
-      if (!opts.liveModelList) return staticTable;
+      if (!opts.liveModelList) return markFellBack(mergeModelTables(staticTable, {}, providerCfg?.models));
       let key = apiKeyOf(auth);
       if (!key) {
         const stored = await ctx.client?.auth?.get?.({ path: { id: provider } })?.catch?.(() => null);
         key = apiKeyOf(stored);
       }
-      if (!key) return staticTable;
+      if (!key) return markFellBack(mergeModelTables(staticTable, {}, providerCfg?.models));
       // 带 TTL + 单飞 + 失败回退：连续打开模型列表不会每次都打上游
       const { table } = await cachedModelTable({
         base: BASE,
@@ -360,9 +380,10 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
         apiKey: key,
         ttlMs: opts.modelListTtlMs,
         dispatcher,
+        signal,
         proxy: opts.proxy === "direct" ? false : opts.proxy || undefined,
       });
-      if (!table) return mergeModelTables(staticTable, peekModelTable() ?? {}, providerCfg?.models);
+      if (!table) return markFellBack(mergeModelTables(staticTable, peekModelTable() ?? {}, providerCfg?.models));
       return mergeModelTables(staticTable, table, providerCfg?.models);
     },
   };

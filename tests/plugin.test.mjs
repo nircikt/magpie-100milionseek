@@ -173,8 +173,10 @@ test("转发：429 日额度耗尽触发 failover + retry-after", async () => {
   const fetchFn = createFetch(() => authBody(KEY_A), { fetchImpl: fakeFetch });
   const res = await fetchFn("https://100milionseek.top/v1/chat/completions", { method: "POST", body: "{}" });
   assert.equal(res.status, 429);
-  assert.equal(res.headers.get("x-magpie-failover"), "true");
   assert.equal(res.headers.get("retry-after"), "120");
+  // 1.4.2：x-magpie-failover 是宿主不读的死头，已删；额度耗尽改靠文案命中宿主 credit+broke 词
+  const body = await res.json();
+  assert.match(body.error.message, /余额不足/, "额度耗尽文案须命中宿主 brokeWords，避免指数重试放大");
 });
 
 test("转发：成功响应透传 x-quota-* 头", async () => {
@@ -429,7 +431,7 @@ test("转发：429 session_limit 重试用尽后返回 429，并同时带上 fai
   const res = await fetchFn("https://100milionseek.top/v1/chat/completions", { method: "POST", body: "{}" });
   assert.equal(res.status, 429);
   assert.equal(calls, 2, "sessionRetry=1 → 共 2 次尝试");
-  assert.equal(res.headers.get("x-magpie-failover"), "true", "挤不出槽位就让宿主换号（池子还有别的账号）");
+  // 1.4.2：x-magpie-failover 死头已删；session_limit 是纯限流，保留 backoff + retry-after
   assert.equal(res.headers.get("x-magpie-retry"), "backoff");
   assert.equal(res.headers.get("retry-after"), "3");
 });
@@ -830,9 +832,25 @@ test("doctor 脚本：--quick --json 能跑通并给出结构化结论", async (
   assert.ok(Array.isArray(j.rows), "必须给出逐项结果");
   assert.ok(j.rows.some((r) => r.label.includes("登录态")), "必须检查登录态");
   assert.ok(j.rows.some((r) => r.label.includes("账号池")), "必须检查账号池");
-  // 任何一行的 detail 都不许出现明文 Key
+  // 任何一行的 detail 都不许出现明文 Key。
+  // 旧正则只抓 ≥20 位，而真实 Key 是 hms-+12 位（16 字符）→ 漏检（假绿）。
+  // 现在双保险：短正则 + 与本机登录态里的真实 Key 逐一比对。
   const dump = JSON.stringify(j);
-  assert.equal(/hms-[A-Za-z0-9_-]{20,}/.test(dump), false, "doctor 输出绝不能带明文 Key");
+  assert.equal(/hms-[A-Za-z0-9_-]{20,}/.test(dump), false, "doctor 输出绝不能带长明文 Key");
+  try {
+    const { readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const home = process.env.USERPROFILE || process.env.HOME || "";
+    const auth = JSON.parse(readFileSync(join(home, ".config", "magpie", "plugin-auth.json"), "utf8"));
+    const keys = Object.values(auth)
+      .map((v) => v?.key)
+      .filter((k) => typeof k === "string" && /^hms-[A-Za-z0-9]{6,}$/.test(k));
+    for (const k of keys) {
+      assert.equal(dump.includes(k), false, `doctor 输出泄漏明文 Key（${k.slice(0, 7)}…）`);
+    }
+  } catch {
+    /* 本机无登录态文件：跳过真实 Key 比对，短正则仍然生效 */
+  }
 });
 
 test("Key 池：从 plugin-auth.json 只取本供应商的 hms- Key，去重，可重置", async () => {

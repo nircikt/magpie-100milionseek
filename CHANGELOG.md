@@ -1,0 +1,39 @@
+# Changelog
+
+## 1.4.2（2026-12-11）— 全面审计修复版
+
+两轮自检（39 项发现去重排序）后的修复合集。85/85 测试绿 + `scripts/check.mjs` 契约自检 PASS。
+
+### 第一轮（P1×8 + P2×11）
+- **P1-1 额度守卫**：`usage.num` / `auth.quotaNum` 不再被 `Number(null/""/false)=0` 骗过；缺 `x-quota-*` 头不再伪造 `0/0 tokens`。本轮统一为 `http.numberOrNull` 单一守卫（顺带认千分位串）。
+- **P1 额度耗尽排序**：`daily_quota_exceeded` 的账号报 `used:100%`，路由排到队尾而不是当空号优先。
+- **P1 失败缓存 5s**：额度探测失败不再缓存 60s（成功仍 60s 口径，失败 5s 快重试）。
+- **P1 usage 契约**：`span` 改秒、`used` 百分比、`{plan,windows}` 形状对齐 magpie 契约；`callOpts.signal` 透传。
+- **P1 429 换号措辞**：quota 429 错误体前缀「账号每日额度已耗尽（余额不足）」命中宿主 brokeWords，宿主自己的轮转才会切账号；删掉宿主根本不认的 `x-magpie-failover` / `x-magpie-retry` 死头。
+- **P1 getAuth 异常**：两条路径都 try/catch → 503 + kept，不再抛穿 loader。
+- **P1 translateError 分档**：网络失败 503；401 严格判（403 须带 authCode）；quotaLike 排除 rate/rpm/waf/频率措辞；retry-after 原样透传；failover-401 → 503+kept。
+- **P2 并发闸/模型表进程级单例**：`globalThis[Symbol.for(...)]`，多模块实例不再各建一套闸。
+- **P2 clampInt**：空串/null 回退默认（陷阱 #95），不再静默降 0 关闸。
+- **P2 模型条目能力**：tool_call/toolcall/reasoning/attachment/free/modalities/capabilities 全声明（上游实测收图+工具）；`__proto__`/`constructor` id 跳过。
+- **P2 模型表负缓存**：刷新失败 30s 退避，不再每请求打上游。
+- **P2 markFellBack**：回退表打 `magpie.fellBack` symbol。
+- **P2 账本 merge-on-save**：并发写不丢键；`markSuccess` 用 tombstone 防磁盘旧记录复活；quota 冷却封顶次日 UTC 零点。
+- **P2 CLI 导入**：原子写（tmp+rename）��时间戳 .bak、retryable 保留原条目、flag 吞值守卫；bulk-import 剥尾部 `-/_` 分隔符。
+- **P2 契约自检**：新增 `scripts/check.mjs`（manifest/icon/单工厂/_internal/契约字段/版本一致/无本机路径/无长 token）+ `package.json` 的 `magpie.providers` manifest。
+
+### 第二轮（发布前收尾）
+- **SSE 空闲看门狗（新选项 `streamIdleMs`，默认 90s，0=关）**：上游首字节后挂死时掐断流（504 语义 `stream_idle_timeout`）并经 `releaseOnEnd` 释放并发槽位；只有真实 `data:` 帧续期，keepalive 注释帧不续期。
+- **Request input 支持**：`fetch(new Request(...))` 的 method/body/signal/headers 不再丢失（POST 不再变 GET，body 透传，GET /models 本地应答）。
+- **authorize 代理/取消透传**：`keyOnlyLogin` 透传 proxy（`direct` 归一 Bun `proxy:false`）与 signal；`verifyApiKey` 对已取消 signal 提前返回，不再发校验请求。
+- **死代码清理**：删 `src/transport.mjs`（整文件未引用）、`providerIdentity`、`IMPORT_CONCURRENCY`、`opts.healthFile` 死选项；`numberOrNull` 从死代码变唯一守卫。
+- **测试假绿修复**：长超时测试改为截获 `AbortSignal.timeout` 实参断言真实超时值（旧断言 t=0 恒真）；doctor 泄漏检查加「与本机真实 Key 逐一比对」（旧正则只抓 ≥20 位，漏 16 位真 Key）。
+- **README 纠偏**：旧账号 `cat-clash` 链接改 `nircikt`；failover 头描述与实现对齐；importMax 注释纠正（宿主无 import hook）；options 表补 `streamIdleMs`。
+
+### 验证
+- `node --test tests/plugin.test.mjs tests/limits.test.mjs tests/audit-fixes.test.mjs` → **85/85**。
+- `node scripts/check.mjs` → CHECK PASS。
+- 真机网关：chat 200（in=683/out=3）、tools `finish_reason=tool_calls`。
+- 审计全文：`docs/AUDIT-20261211.md`。
+
+## 1.4.1 及更早
+见 git 历史（`fix(1.4.1)` 并发闸进程级单例、`fix(1.4.0)` 并发闸+饱和重试+记账纠偏、1.3.x 健康账本/doctor/503 重试链等）。

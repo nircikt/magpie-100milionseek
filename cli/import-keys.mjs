@@ -24,7 +24,7 @@
  *   --json                结果以 JSON 输出
  *   -h, --help
  */
-import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync, renameSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { createHash } from "node:crypto";
@@ -58,7 +58,12 @@ function parseArgs(args) {
     else if (a === "-h" || a === "--help") out.help = true;
     else if (a === "--provider" || a === "--config" || a === "--proxy") {
       const v = args[++i];
-      if (v) out[a.slice(2)] = v;
+      // 值不能是另一个 flag：`--config --dry-run` 会把 "--dry-run" 当路径真写盘（P3）
+      if (!v || v.startsWith("--")) {
+        console.error(`选项 ${a} 需要一个值，收到「${v ?? "(空)"}」。`);
+        process.exit(2);
+      }
+      out[a.slice(2)] = v;
     } else if (a.startsWith("--provider=")) out.provider = a.split("=")[1];
     else if (a.startsWith("--config=")) out.config = a.slice(a.indexOf("=") + 1);
     else if (a.startsWith("--proxy=")) out.proxy = a.slice(a.indexOf("=") + 1);
@@ -168,6 +173,7 @@ async function main() {
 
   const results = [];
   const verified = [];
+  const preserveKeys = new Set(); // 上游抖动（retryable）的现有号：--reset 也保留，绝不误删（P1-7）
   for (const entry of entries) {
     const key = entry.apiKey;
     if (existingKeys.has(key) && !opt.reset) {
@@ -181,6 +187,12 @@ async function main() {
       const proxyOpt = opt.proxy === "direct" ? false : opt.proxy || undefined;
       const check = await verifyApiKey(key, { proxy: proxyOpt, timeoutMs: 20_000 });
       if (!check.ok) {
+        if (check.retryable && existingKeys.has(key)) {
+          // 站点暂不可用 ≠ Key 坏了：保留现有条目，不删不判无效（P1-7）
+          preserveKeys.add(key);
+          results.push({ key, status: "keep", reason: `上游暂不可用，保留���条目（${check.reason}）` });
+          continue;
+        }
         results.push({ key, status: "invalid", reason: check.reason });
         continue;
       }
@@ -207,7 +219,10 @@ async function main() {
     const next = { ...authFile };
     if (opt.reset) {
       for (const name of Object.keys(next)) {
-        if (name === provider || name.startsWith(prefix)) delete next[name];
+        if (name !== provider && !name.startsWith(prefix)) continue;
+        const k = next[name]?.key || next[name]?.apiKey;
+        if (typeof k === "string" && preserveKeys.has(k.trim())) continue; // 抖动号保留（P1-7）
+        delete next[name];
       }
     }
     // 第一个账号放 provider 主键，其余放 provider#slot；主键被占则都走 slot
@@ -224,14 +239,19 @@ async function main() {
     });
 
     mkdirSync(dirname(configPath), { recursive: true });
+    // 时间戳备份：固定 .bak 会被第二次导入覆盖，丢上一版（P1-6）
     if (existsSync(configPath)) {
+      const ts = new Date().toISOString().replace(/[:.]/g, "-");
       try {
-        copyFileSync(configPath, `${configPath}.bak`);
+        copyFileSync(configPath, `${configPath}.bak-${ts}`);
       } catch {
         /* ignore */
       }
     }
-    writeFileSync(configPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    // 原子写：tmp + rename，崩溃不会留下半截 JSON 损坏全供应商登录态（P1-6）
+    const tmp = `${configPath}.tmp-${process.pid}-${Date.now()}`;
+    writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, configPath);
     report.written = verified.length;
   }
 
@@ -243,7 +263,7 @@ async function main() {
   console.log(`\n识别：${stats.tokensFound} 个 Key，重复 ${stats.duplicate}，形态错误 ${stats.invalidShape}`);
   console.log(`结果：成功 ${results.filter((r) => r.status === "ok").length}，跳过 ${results.filter((r) => r.status === "skip").length}，无效 ${results.filter((r) => r.status === "invalid").length}`);
   for (const r of results) {
-    const tag = { ok: "OK  ", skip: "SKIP", invalid: "BAD " }[r.status];
+    const tag = { ok: "OK  ", skip: "SKIP", invalid: "BAD ", keep: "KEEP" }[r.status] || "????";
     console.log(`  [${tag}] ${r.key.slice(0, 8)}…${r.key.slice(-4)}  ${r.reason}`);
   }
   for (const e of errors) {
@@ -253,7 +273,7 @@ async function main() {
     console.log("\n(dry-run，未写盘)");
   } else {
     console.log(`\n已写入 ${report.written} 个账号 → ${configPath}`);
-    console.log("重启 Magpie 后生效（Plugins → Reload，或在设置里重新载入插件）。");
+    console.log("生效：magpie plugin off <spec> && magpie plugin on <spec> && magpie provider on hms（重载即可，无需重启 Magpie）。");
   }
 }
 

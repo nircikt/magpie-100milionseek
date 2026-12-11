@@ -23,6 +23,7 @@ import {
   BUSY_RETRY_MAX,
   MAX_INFLIGHT,
   QUEUE_MAX_WAIT_MS,
+  STREAM_IDLE_MS,
 } from "./config.mjs";
 import { createGate, releaseOnEnd } from "./limit.mjs";
 import { apiKeyOf } from "./auth.mjs";
@@ -137,8 +138,11 @@ function translateError(error) {
   const headers = new Headers();
   // 上游没答（超时 / 连接断）= 504 而不是 500：宿主对 5xx 与 504 的降温策略不同，
   // 而且 500 会让「网络抖动」看起来像「供应商坏了」。
-  let finalStatus = status || (error?.timedOut ? 504 : 502);
+  // 上游没答（超时 / 连接断）= 504/503 + kept，不是 500/502：网络抖动不该被当「供应商坏了」
+  // 或「凭据失效」（P2-5）。
+  let finalStatus = status || (error?.timedOut ? 504 : 503);
   let signIn = "";
+  let quotaExhausted = false;
   const retryRawOf = (...values) => {
     for (const v of values) {
       const n = Number(v);
@@ -147,47 +151,58 @@ function translateError(error) {
     return 0;
   };
 
-  if (status === 401 || /invalid_api_key|missing_api_key|unauthorized/i.test(`${code} ${message}`)) {
+  // 401 才升账号级 expired；invalid_api_key/missing_api_key 在 401/403 上成立。
+  // 不再用裸 unauthorized 把任意状态码（如 403 模型级 / 500）升成 401 打死账号（P2-4）。
+  const authCode = /invalid_api_key|missing_api_key/i.test(`${code} ${message}`);
+  if (status === 401 || (status === 403 && authCode)) {
     finalStatus = 401;
     signIn = "expired";
     headers.set("x-magpie-sign-in", "expired");
   } else if (status === 429) {
     finalStatus = 429;
     if (/session_limit/i.test(`${code} ${message}`)) {
-      // 并发槽位满（站点硬限 5/账号）。插件内已经重试过了，这里仍返回说明真挤：
-      // 同时挂 failover —— 池子里还有别的账号，换号比让这个账号干等更快。
-      const wait = retryRawOf(bodyErr?.retry_after_s, bodyErr?.retry_after, 2);
+      // 并发槽位满（站点硬限 5/账号）：纯限流，宿主应退避而非判额度耗尽。
+      const wait = retryRawOf(bodyErr?.retry_after_s, bodyErr?.retry_after, error?.retryAfterHeader, 2);
       headers.set("retry-after", String(Math.max(1, Math.min(30, Math.round(wait)))));
       headers.set("x-magpie-retry", "backoff");
-      headers.set("x-magpie-failover", "true");
     } else {
+      // 额度类 429：读上游 Retry-After 头（P2-2）；文案补宿主 credit+broke 命中词，
+      // 让网关判 failCredit 立即透传，不再指数重试放大（P2-3）。
+      quotaExhausted = /quota|exceeded|limit_reached|free[-_ ]?models|daily/i.test(`${code} ${message}`);
       const retryRaw = retryRawOf(
         bodyErr?.retry_after_s,
         bodyErr?.retry_after,
         error?.body?.retry_after_s,
         error?.body?.retry_after,
+        error?.retryAfterHeader,
         60,
       );
       headers.set("retry-after", String(Math.max(1, retryRaw)));
-      headers.set("x-magpie-failover", "true"); // 日额度耗尽 → magpie 换下一个账号
     }
   } else if (status === 503 || /saturated|upstream_busy/i.test(`${code} ${message}`)) {
     finalStatus = 503;
-    // 站点的 retry-after 头（如 upstream_busy 的 20s）原样透传给宿主；拿不到再兜底 5s
     const retryRaw = retryRawOf(bodyErr?.retry_after_s, error?.retryAfterHeader, 5);
     headers.set("retry-after", String(Math.max(1, retryRaw)));
   } else if (status >= 500) {
     finalStatus = status;
   }
   if (error?.timedOut && !headers.has("retry-after")) {
-    // 没答 ≠ 全站故障：给宿主一个可重试的信号，别把它当 500 记住
     headers.set("retry-after", "5");
     headers.set("x-magpie-retry", "backoff");
   }
+  // 网络 / 5xx / 503 / 504：账号本身没坏，显式 kept，避免宿主误标 lapsed（P2-5）。
+  if (!signIn && (finalStatus === 503 || finalStatus === 504 || finalStatus >= 500 || status === 0)) {
+    headers.set("x-magpie-sign-in", "kept");
+  }
 
+  let outMessage = redact(message || errorText(error));
+  if (quotaExhausted) {
+    // 同时命中宿主 creditWords（额度/余额）与 brokeWords（余额不足）→ failCredit 不重试。
+    outMessage = `账号每日额度已耗尽（余额不足）：${outMessage}`;
+  }
   const body = {
     error: {
-      message: redact(message || errorText(error)),
+      message: outMessage,
       type: error?.type || "upstream_error",
       code: code || String(status),
     },
@@ -273,6 +288,76 @@ function sleepMs(ms, signal) {
 }
 
 /**
+ * SSE 空闲看门狗（P2-10）：上游首字节后挂死（不再吐数据）时掐断流，
+ * 让 releaseOnEnd 释放并发槽位，而不是占槽到永远。
+ * 只有真实 `data:` 帧续期；keepalive 注释帧（`: ping`）不续期。
+ * 超时后以 504 语义 error 掉输出流（宿主能看到失败，不是静默截断）。
+ */
+function idleGuard(body, idleMs) {
+  if (!body || typeof body.getReader !== "function" || !(idleMs > 0)) return body;
+  const decoder = new TextDecoder();
+  let reader = null;
+  let timer = null;
+  let timedOut = false;
+  const arm = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        reader?.cancel("stream idle timeout");
+      } catch {
+        /* ignore */
+      }
+    }, idleMs);
+    timer?.unref?.();
+  };
+  return new ReadableStream({
+    start() {
+      reader = body.getReader();
+      arm();
+    },
+    async pull(controller) {
+      try {
+        const step = await reader.read();
+        if (step.done) {
+          clearTimeout(timer);
+          if (timedOut) {
+            controller.error(
+              Object.assign(new Error("上游流空闲超时（已掐断并释放槽位）"), {
+                status: 504,
+                code: "stream_idle_timeout",
+              })
+            );
+          } else {
+            controller.close();
+          }
+          return;
+        }
+        let text = "";
+        try {
+          text = typeof step.value === "string" ? step.value : decoder.decode(step.value, { stream: true });
+        } catch {
+          /* 二进制帧不参与续期判断 */
+        }
+        if (/(^|\r?\n)data:/.test(text)) arm();
+        controller.enqueue(step.value);
+      } catch (e) {
+        clearTimeout(timer);
+        controller.error(e);
+      }
+    },
+    cancel(reason) {
+      clearTimeout(timer);
+      try {
+        reader?.cancel(reason);
+      } catch {
+        /* ignore */
+      }
+    },
+  });
+}
+
+/**
  * 生成 loader 用的 fetch。**调用方应建一次并复用**。
  * @param {() => any} getAuth 返回当前账号登录态
  * @param {{base?:string,modelsPath?:string,fetchImpl?:Function,signal?:AbortSignal,
@@ -302,6 +387,15 @@ export function createFetch(getAuth, opts = {}) {
   const busyRetryMax = Number.isFinite(Number(opts.busyRetry))
     ? Math.max(0, Math.min(6, Math.trunc(Number(opts.busyRetry))))
     : BUSY_RETRY_MAX;
+  // SSE 空闲看门狗（P2-10）：上游首字节后挂死时掐断流并释放槽位；0 = 关。
+  // 空串/非数字回退默认（陷阱 #95）。
+  const streamIdleRaw = opts.streamIdleMs;
+  const streamIdleMs =
+    streamIdleRaw == null || (typeof streamIdleRaw === "string" && streamIdleRaw.trim() === "")
+      ? STREAM_IDLE_MS
+      : Number.isFinite(Number(streamIdleRaw))
+        ? Math.max(0, Math.min(600_000, Math.trunc(Number(streamIdleRaw))))
+        : STREAM_IDLE_MS;
 
   // 插件内总并发闸。实测：站点饱和阈值在 10~24 并发之间，而且**换 Key 无效**
   //（24 并发分散到 18 个账号照样 13×503）。所以在插件里排队，把在途压在阈值以下。
@@ -338,13 +432,24 @@ export function createFetch(getAuth, opts = {}) {
 
   return async function magpieFetch(input, init = {}) {
     const timing = debugTiming ? createTiming({ enabled: true, sink: opts.timingSink }) : null;
+    // input 可能是 Request 对象：method/body/signal/headers 不能丢（P3/R12）
+    const reqInput =
+      input && typeof input === "object" && typeof input.url === "string" && typeof input.method === "string"
+        ? input
+        : null;
     const url = typeof input === "string" ? input : input?.url ?? String(input);
-    const externalSignal = init?.signal ?? opts.signal;
+    const method = String(init?.method ?? reqInput?.method ?? "GET").toUpperCase();
+    const externalSignal = init?.signal ?? reqInput?.signal ?? opts.signal;
     const path = tailOf(url);
 
     // GET /models：本地应答。优先用 provider hook 刷进缓存的在线表，否则静态表。
-    if (isModelsRequest(url) && (init?.method ?? "GET").toUpperCase() === "GET") {
-      const auth = await getAuth();
+    if (isModelsRequest(url) && method === "GET") {
+      let auth = null;
+      try {
+        auth = await getAuth();
+      } catch {
+        auth = null; // 账号库抖动：契约要求 fetch 永不抛，走未登录出口（P1-3）
+      }
       if (!apiKeyOf(auth)) return missingKeyResponse();
       const live = peekModelTable();
       const headers = new Headers({ "content-type": "application/json; charset=utf-8" });
@@ -354,11 +459,23 @@ export function createFetch(getAuth, opts = {}) {
       return jsonResponse(payload, { status: 200, headers });
     }
 
-    const auth = await getAuth();
+    let auth;
+    try {
+      auth = await getAuth();
+    } catch (e) {
+      // 账号库读取失败 ≠ 凭据失效：503 + kept，绝不抛异常直穿宿主（P1-3）
+      return errorResponse(503, `账号读取失败：${redact(errorText(e))}`, "upstream_error", "auth_store", {
+        "x-magpie-sign-in": "kept",
+        "retry-after": "5",
+      });
+    }
     const key = apiKeyOf(auth);
     if (!key) return missingKeyResponse();
 
-    const headers = cleanHeaders(init);
+    const headers = cleanHeaders({
+      headers: init?.headers ?? reqInput?.headers,
+      body: init?.body ?? reqInput?.body,
+    });
     headers.set("authorization", `Bearer ${key}`);
 
     const target = /^https?:\/\//i.test(url) ? url : `${base}${url.startsWith("/") ? url : `/${url}`}`;
@@ -373,11 +490,12 @@ export function createFetch(getAuth, opts = {}) {
     }
 
     // 请求体：默认原样透传；配置了 dropTools 才在转发层裁工具（只动 body.tools）
-    let body = init?.body;
+    // Request input 的 body 是一次性流：clone 一份再读，原 Request 不被消费
+    let body = init?.body ?? (reqInput?.body ? reqInput.clone().body : undefined);
     if (dropRules.length && body && isChatRequest(url)) {
       body = dropToolsFromBody(body, dropRules);
     }
-    const reqInit = { ...init, headers, signal };
+    const reqInit = { ...init, method, headers, signal };
     if (body !== init?.body) {
       reqInit.body = body;
       headers.delete("content-length"); // 裁过工具还留着旧长度 → 上游会挂住/400
@@ -453,10 +571,17 @@ export function createFetch(getAuth, opts = {}) {
       }
       if (res?.ok) break;
 
-      // 失败分支不需要保留 body，直接读 text（不 clone，省一次 tee）
+      // 失败分支不需要保留 body，直接读 text（不 clone，省一次 tee）。
+      // 加 10s 上限：错误体挂住时不让槽位干等到 600s 总超时（P2-17）。
       let text = "";
       try {
-        text = await res.text();
+        text = await Promise.race([
+          res.text().catch(() => ""),
+          new Promise((r) => {
+            const t = setTimeout(() => r(""), 10_000);
+            t?.unref?.();
+          }),
+        ]);
       } catch {
         /* ignore */
       }
@@ -514,9 +639,12 @@ export function createFetch(getAuth, opts = {}) {
           // 只有「额度类」429 才记「冷却到 reset_at」。WAF / RPM / HTML / 无 code 的 429
           // 一律分钟级冷却 —— 否则一把当天还有额度的健康号会被记成「冷却到次日 0 点」，
           // 池子越用越小，最后全败 → 宿主把 provider 置 off（「动不动限流、不可用」的根源）。
-          const quotaLike = /quota|exceeded|limit_reached|free[-_ ]?models/i.test(
-            `${err.code} ${err.message}`
-          );
+          // 收紧：RPM/WAF/并发类（rate/rpm/waf/too many/session/throttl）即便含 exceeded
+          // 也归 rate（分钟级），绝不锁到次日零点（P1-4，1.4.0 修复补全）。
+          const txt = `${err.code} ${err.message}`;
+          const rateLike = /rate|rpm|waf|too many|session|throttl|频率|请求过快/i.test(txt);
+          const quotaLike =
+            !rateLike && /daily|quota|token|exceeded|limit_reached|free[-_ ]?models|额度|余额/i.test(txt);
           if (quotaLike) {
             noteFailure(currentKey, "quota", {
               resetAt: parsed?.error?.reset_at ?? parsed?.reset_at,
@@ -553,6 +681,14 @@ export function createFetch(getAuth, opts = {}) {
 
       dropSlot();
       timing?.finish(path, res?.status ?? 0);
+      // 换号后的 401 是「别的 Key 失效」，不是宿主所选账号失效：只记账本，
+      // 对宿主回 503+kept，避免把健康账号标成 lapsed 粘性（P2-4）。
+      if (err.status === 401 && currentKey !== key) {
+        return errorResponse(503, "备用 Key 失效，本账号登录态保留", "upstream_error", "failover_auth", {
+          "x-magpie-sign-in": "kept",
+          "retry-after": "5",
+        });
+      }
       return translateError(err);
     }
 
@@ -581,7 +717,12 @@ export function createFetch(getAuth, opts = {}) {
     // 槽位不在这里释放：挂到响应流结束（读空 / 出错 / 被取消）才算上游真的做完
     const slotToRelease = releaseSlot;
     releaseSlot = null;
-    const tapped = timing ? tapStream(res.body, timing) : res.body;
+    // SSE 挂死兜底：空闲看门狗掐断后，releaseOnEnd 在 error 路径释放槽位（P2-10）
+    let baseBody = res.body;
+    if (streamIdleMs > 0 && /text\/event-stream/i.test(res.headers.get("content-type") || "")) {
+      baseBody = idleGuard(baseBody, streamIdleMs);
+    }
+    const tapped = timing ? tapStream(baseBody, timing) : baseBody;
     const outBody = slotToRelease ? releaseOnEnd(tapped, slotToRelease) : tapped;
     const out = new Response(outBody, { status: res.status, statusText: res.statusText, headers: outHeaders });
     // 只打点不等待：body 还没消费完，finish 由 tapStream 在流结束时输出总耗时

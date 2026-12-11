@@ -1,6 +1,6 @@
 {
   "name": "magpie-100milionseek-auth",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "100 Million Seek (100milionseek.top) provider plugin for Magpie — API Key sign-in with one-click bulk import.",
   "type": "module",
   "main": "./index.mjs",
@@ -15,6 +15,7 @@
   ],
   "scripts": {
     "test": "node --test tests/*.test.mjs",
+    "check": "node scripts/check.mjs",
     "import": "node cli/import-keys.mjs",
     "doctor": "node scripts/doctor.mjs"
   },
@@ -40,6 +41,13 @@
       "en": "100 Million Seek (100milionseek.top) API Key sign-in with one-click bulk key import."
     },
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgdmlld0JveD0iMCAwIDY0IDY0Ij48cmVjdCB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHJ4PSIxNCIgZmlsbD0iIzBiMTEyMCIvPjxwYXRoIGQ9Ik0xMyA0MWw5LTE4IDkgMTggOS0xOCA5IDE4IiBmaWxsPSJub25lIiBzdHJva2U9IiMzOGJkZjgiIHN0cm9rZS13aWR0aD0iNC41IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz48Y2lyY2xlIGN4PSIzMiIgY3k9IjIzIiByPSIzLjIiIGZpbGw9IiNhNzhiZmEiLz48L3N2Zz4=",
-    "maxConcurrency": 5
+    "maxConcurrency": 5,
+    "providers": {
+      "hms": {
+        "id": "hms",
+        "name": "100 Million Seek",
+        "website": "https://100milionseek.top"
+      }
+    }
   }
 }
