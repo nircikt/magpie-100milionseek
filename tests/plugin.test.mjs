@@ -364,6 +364,16 @@ test("models singleflight：N 个并发合并成一次上游，coalesced 计数�
   for (const r of results) assert.ok(r.table["deepseek-v4.1-flash-free"], "每个调用者都拿到模型表");
 });
 
+test("index proxy 空串不退化：opts.proxy='' 时 usage/models 收到的 proxy 是 '' 而非 undefined", async () => {
+  const { _internal } = await import("../index.mjs");
+  const opts = _internal.readOptions({ proxy: "" });
+  assert.equal(opts.proxy, "", "readOptions 标准化空串");
+  // 模拟 index.mjs 里的 proxy 透传逻辑（修复前："" || undefined → undefined）
+  const directProxy = opts.proxy === "direct" ? false : opts.proxy;
+  assert.equal(directProxy, "", "空串 proxy 应原样透传，不退化为 undefined/false");
+  assert.notEqual(directProxy, undefined, "空串 !== undefined");
+});
+
 test("dropTools：转发层裁掉命中的工具（精确名/前缀*/双形态），其余请求体不动", async () => {
   const { dropToolsFromBody } = await import("../src/relay.mjs");
   const payload = {

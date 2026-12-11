@@ -254,7 +254,7 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
         ttlMs: opts.usageCacheMs,
         timeoutMs: opts.usageTimeoutMs,
         dispatcher,
-        proxy: opts.proxy === "direct" ? false : opts.proxy || undefined,
+        proxy: opts.proxy === "direct" ? false : opts.proxy,
       });
       usageCache.set(getAuth, sharedUsage);
     }
@@ -382,7 +382,7 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
         ttlMs: opts.modelListTtlMs,
         dispatcher,
         signal,
-        proxy: opts.proxy === "direct" ? false : opts.proxy || undefined,
+        proxy: opts.proxy === "direct" ? false : opts.proxy,
       });
       if (!table) return markFellBack(mergeModelTables(staticTable, peekModelTable() ?? {}, providerCfg?.models));
       return mergeModelTables(staticTable, table, providerCfg?.models);

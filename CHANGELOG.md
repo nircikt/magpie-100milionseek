@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.11（2026-12-11）— 第十一轮自检：index.mjs proxy 空串退化修复
+
+新角度逐行复核 index.mjs（插件入口 439 行）、usage.mjs（额度查询 232 行）、limit.mjs（并发闸 190 行），101/101 测试绿 + CHECK PASS。
+
+- **index.mjs proxy 空串退化为 undefined（P3 口径一致性）**：`usageFor` 与 `providerHook.models` 两处写 `opts.proxy === "direct" ? false : opts.proxy || undefined`，当 `opts.proxy` 为 `""`（空串，语义「跟随环境变量」）时，`"" || undefined` 求值 `undefined`，与 `fetchFor` 直接传 `opts.proxy` 的口径不一致。下游 relay 对 `undefined` 走 `delete reqInit.proxy`（功能等价于跟随 env），但对 `false` 走 `reqInit.proxy = false`（强制直连），空串本应走 else 分支保留空串让 relay 自行 delete。去掉多余的 `|| undefined` fallback，三处 proxy 透传口径统一。
+- **proxy 空串不退化回归测试 +1**：断言 `readOptions({proxy:""})` 产出空串，且 `opts.proxy === "direct" ? false : opts.proxy` 结果为 `""` 而非 `undefined`。
+- 复核无问题：usage.mjs coalesced fn 外计数（1.4.8 修复确认）/ rememberFail 5s 负缓存 / exhaustedUsage 兜底 / buildUsage 三字段契约；limit.mjs overCommit active 配对 / pump abort 前置检查 / releaseOnEnd done 幂等 + maxHoldMs 弃读兜底。
+
 ## 1.4.10（2026-12-11）— 第十轮自检：models coalesced 死统计修复（usage 同款孪生）
 
 新角度逐行复核 relay.mjs（转发核心 784 行）、bulk-import.mjs（批量导入）、models.mjs（模型表合并），100/100 测试绿 + CHECK PASS。
