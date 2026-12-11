@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.10（2026-12-11）— 第十轮自检：models coalesced 死统计修复（usage 同款孪生）
+
+新角度逐行复核 relay.mjs（转发核心 784 行）、bulk-import.mjs（批量导入）、models.mjs（模型表合并），100/100 测试绿 + CHECK PASS。
+
+- **models `coalesced` 恒 0 假统计（P2 观测缺陷，1.4.8 usage 同款孪生）**：`cachedModelTable` 把 `if (already) modelTableStats.coalesced += 1` 放在 singleflight 的 fn **内部**，但 singleflight 只对**首个**调用者执行 fn（其余并发者直接拿现有 promise，fn 不跑）。首个调用者 `already=false` → 计数永不增，`modelTableStats.coalesced` 恒 0，诊断里「模型表并发合并次数」永远 0。1.4.8 修了 usage 的这一处，models 的同款当时漏网。把计数移到 fn **外**（already 判定后、singleflight 前），每个加入现有 inflight 的调用者各计一次；顺带删冗余的 `modelInflight.size > 0 &&`（has 已蕴含）。
+- **models singleflight 并发回归测试 +1**：扣住上游让 5 个并发 `cachedModelTable()` 全挂同一 inflight，断言上游只打 1 次 / `coalesced===4` / 5 个都拿到模型表。**before/after 实证**：还原旧接线该测试失败（actual 0 ≠ expected 4），修复后通过。
+- 复核无问题：relay 重试环各路径 dropSlot 无泄漏、闸槽位成功挂流结束/失败立刻放、idleGuard 行缓冲拆帧续期、duplex 按 body 形态补、dropToolsFromBody 异常回退原 body、translateError 三处额度口径统一；bulk-import 全局抓取/尾分隔符剥离/去重/上限截断/脱敏诊断；models 原型名 id 跳过/judge 硬过滤/merge 优先级（用户>在线>静态）/失败 30s 退避/proxy 透传。
+
 ## 1.4.9（2026-12-11）— 第九轮自检：timeoutSignal 手工合成监听器泄漏修复
 
 新角度逐行复核此前未深审的基础层 http.mjs（apiFetch/timeoutSignal/redact/errorText/numberOrNull）、cache-key.mjs（指纹）、pool.mjs（连接池），99/99 测试绿 + CHECK PASS。

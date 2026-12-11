@@ -175,9 +175,11 @@ export async function cachedModelTable(options = {}) {
     return { table: stale ?? null, cached: true, stale: Boolean(stale), fellBack: !stale };
   }
 
-  const already = modelInflight.size > 0 && modelInflight.has(key);
+  const already = modelInflight.has(key);
+  // coalesced 必须在 fn 外计：singleflight 只对首个调用者执行 fn（其余直接拿现有
+  // promise，fn 不跑），放 fn 里则首个���用者 already=false → 恒 0（假统计，与 usage 同款）。
+  if (already) modelTableStats.coalesced += 1;
   return singleflight(modelInflight, key, async () => {
-    if (already) modelTableStats.coalesced += 1;
     // 拿到锁后二次检查：排队期间别的请求可能已经填好了
     const again = modelStore.peek(key);
     if (again && again.age < ttlMs) {

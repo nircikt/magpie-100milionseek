@@ -339,6 +339,31 @@ test("timeoutSignal 手工合成（AbortSignal.any 缺失）：abort 监听器�
   }
 });
 
+test("models singleflight：N 个并发合并成一次上游，coalesced 计数正确（旧版恒 0，usage 同款）", async () => {
+  const { cachedModelTable, resetModelTableCache, modelTableStats } = await import("../src/models.mjs");
+  resetModelTableCache();
+  let calls = 0;
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const fakeFetch = async () => {
+    calls += 1;
+    await gate; // 扣住上游，让 5 个调用者都挂到同一个 inflight 上
+    return new Response(JSON.stringify({ data: [{ id: "deepseek-v4.1-flash-free", context_length: 198000 }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const opts = { base: "https://100milionseek.top/v1", apiKey: KEY_A, ttlMs: 1_000, fetchImpl: fakeFetch };
+  const all = Promise.all(Array.from({ length: 5 }, () => cachedModelTable(opts)));
+  await new Promise((r) => setTimeout(r, 30)); // 让 5 个都进入 singleflight
+  release();
+  const results = await all;
+  assert.equal(calls, 1, "5 个并发只打一次上游（singleflight 合并）");
+  assert.equal(modelTableStats.upstream, 1);
+  assert.equal(modelTableStats.coalesced, 4, "后 4 个加入者各计一次（旧版把计数放 fn 里 → 恒 0）");
+  for (const r of results) assert.ok(r.table["deepseek-v4.1-flash-free"], "每个调用者都拿到模型表");
+});
+
 test("dropTools：转发层裁掉命中的工具（精确名/前缀*/双形态），其余请求体不动", async () => {
   const { dropToolsFromBody } = await import("../src/relay.mjs");
   const payload = {
