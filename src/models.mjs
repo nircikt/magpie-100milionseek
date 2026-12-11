@@ -17,20 +17,40 @@ import { apiFetch } from "./http.mjs";
 import { keyFingerprint } from "./cache-key.mjs";
 import { createTtlCache, singleflight } from "./cache.mjs";
 
+/**
+ * 上游可控数值只认「有限 number / 非空白数字串」，且按语义过滤。
+ * 裸 Number() 会把 true→1、[7]→7、-5→-5，Math.max(1,…) 再把上下文窗口打成 1 token，
+ * 宿主据此提前压缩/拒绝长输入（P3-48，与 P1-1「先定型再转换」同族）。
+ */
+function positiveNum(v) {
+  if (typeof v === "number") return Number.isFinite(v) && v > 0 ? v : null;
+  if (typeof v === "string" && v.trim()) {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+/** 价格/倍率：允许 0，但拒绝 bool/数组/NaN/负数。 */
+function nonNegNum(v) {
+  if (typeof v === "number") return Number.isFinite(v) && v >= 0 ? v : null;
+  if (typeof v === "string" && v.trim()) {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+  return null;
+}
+
 /** magpie 需要的模型条目形状。 */
 export function modelEntry(id, live = {}) {
   const name =
     (typeof live.name === "string" && live.name.trim()) || MODEL_LABELS[id] || id;
   // 上游用的是 OpenAI 风格的 context_length / max_output_tokens；
   // 旧版只读 live.limit.*（上游从不给），于是永远落到默认值 —— 上游改窗口就跟不上。
-  const context = Math.max(
-    1,
-    Number(live.context_length) || Number(live.limit?.context) || MODEL_CONTEXT,
-  );
-  const output = Math.max(
-    1,
-    Number(live.max_output_tokens) || Number(live.limit?.output) || MODEL_OUTPUT,
-  );
+  const context =
+    positiveNum(live.context_length) ?? positiveNum(live.limit?.context) ?? MODEL_CONTEXT;
+  const output =
+    positiveNum(live.max_output_tokens) ?? positiveNum(live.limit?.output) ?? MODEL_OUTPUT;
   // 能力按 2026-12-11 活体实测声明：上游收图（1×1 红图答对）且会推理（reasoning_content 在场）。
   // 旧版 reasoning/attachment=false 是低报，靠宿主 models.dev 投票才补对（P2-7）。
   const INPUT = { text: true, image: true, audio: false, video: false, pdf: false };
@@ -47,13 +67,15 @@ export function modelEntry(id, live = {}) {
     modalities: { input: ["text", "image"], output: ["text"] },
     capabilities: { reasoning: true, attachment: true, toolcall: true, input: { ...INPUT }, output: { ...OUTPUT } },
     cost: {
-      input: Number(live.cost?.input) || 0,
-      output: Number(live.cost?.output) || 0,
+      input: nonNegNum(live.cost?.input) ?? 0,
+      output: nonNegNum(live.cost?.output) ?? 0,
       cache_read: 0,
       cache_write: 0,
     },
     // 上游的额度倍率（1x / 0.2x）；magpie 不认识，但 usage/诊断会用到
-    ...(Number(live.quota_multiplier) ? { quota_multiplier: Number(live.quota_multiplier) } : {}),
+    ...(positiveNum(live.quota_multiplier) != null
+      ? { quota_multiplier: positiveNum(live.quota_multiplier) }
+      : {}),
   };
 }
 
@@ -280,16 +302,26 @@ export function mergeModelTables(staticTable, liveTable, previous = {}) {
   for (const [id, model] of Object.entries(liveTable ?? {})) {
     if (!model || typeof model !== "object") continue;
     const base = merged[id];
+    // 有 base 时也必须整条深拷：只拷 limit 会把 live 的 capabilities/modalities/cost
+    // 按引用交给宿主，宿主就地写就污染进程级缓存目录（跨账号共享，直到 TTL）（P2-47）。
     merged[id] = base
-      ? { ...base, ...model, limit: { ...(base.limit ?? {}), ...(model.limit ?? {}) } }
+      ? copyEntry({ ...base, ...model, limit: { ...(base.limit ?? {}), ...(model.limit ?? {}) } })
       : copyEntry(model);
   }
   // 「用户改动」旧形态：id → 条目对象（宿主老版本）。就地写属性合并。
   const prevMap =
     previous && typeof previous === "object" && !Array.isArray(previous) ? previous : {};
   for (const [id, prev] of Object.entries(prevMap)) {
+    // 原型名 id 跳过：merged["__proto__"] 经原型链恒 truthy，旧守卫拦不住 →
+    // 赋值改的是返回表的原型，且条目不进 Object.keys（用户选中的模型静默缺失）（P3-49）。
+    if (id === "__proto__" || id === "constructor" || id === "prototype") continue;
+    if (!Object.prototype.hasOwnProperty.call(merged, id)) continue;
     if (merged[id] && prev && typeof prev === "object") {
-      merged[id] = { ...merged[id], ...prev, limit: { ...merged[id].limit, ...(prev.limit ?? {}) } };
+      merged[id] = copyEntry({
+        ...merged[id],
+        ...prev,
+        limit: { ...merged[id].limit, ...(prev.limit ?? {}) },
+      });
     }
   }
   // 新形态：宿主 providers.json 的 models 实测是字符串、pickedFrom 是 id 数组。以前一律按

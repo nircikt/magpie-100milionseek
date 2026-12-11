@@ -623,25 +623,11 @@ export function createFetch(getAuth, opts = {}) {
       let text = "";
       let bodyReadFailed = false;
       try {
-        const reading = readBodyLimited(res, ERROR_BODY_MAX_BYTES);
-        const raced = await Promise.race([
-          reading,
-          new Promise((r) => {
-            const t = setTimeout(() => r(null), 10_000);
-            t?.unref?.();
-          }),
-        ]);
-        if (raced == null) {
-          bodyReadFailed = true;
-          try {
-            await res.body?.cancel?.();
-          } catch {
-            /* ignore */
-          }
-        } else {
-          text = raced.text;
-          bodyReadFailed = Boolean(raced.readError || raced.truncated);
-        }
+        // helper 持有 reader：deadline 和用户取消都由它取消 reader，避免对 locked body.cancel。
+        const bodySignal = timeoutSignal(10_000, signal);
+        const read = await readBodyLimited(res, ERROR_BODY_MAX_BYTES, bodySignal);
+        text = read.text;
+        bodyReadFailed = Boolean(read.readError || read.truncated);
       } catch {
         bodyReadFailed = true;
       }

@@ -35,7 +35,11 @@ export function createTiming(opts = {}) {
       if (!enabled) return;
       const total = nowMs() - started;
       const first = firstChunk < 0 ? "-" : `${firstChunk.toFixed(0)}ms`;
-      sink(`[hms] ${path} ${status ?? 0} ${total.toFixed(0)}ms firstChunk=${first}`);
+      // 观测输出不得破坏请求或把成功 body 变成错误流。
+      try {
+        const pending = sink(`[hms] ${path} ${status ?? 0} ${total.toFixed(0)}ms firstChunk=${first}`);
+        pending?.catch?.(() => {});
+      } catch { /* 自定义 sink 异常也只影响观测 */ }
     },
     get elapsed() {
       return nowMs() - started;

@@ -1,5 +1,58 @@
 # Changelog
 
+## 1.4.21（2026-12-12）— 第十八轮自检：取消穿透 / 观测隔离 / 目录数据完整性
+
+新角度专审「请求被取消或观测出错时，主链路会不会被带坏」+「上游/宿主给的坏数据会不会污染共享目录」。
+共修 3×P2 + 3×P3，全部带可复现 before/after；新增 `tests/round18.test.mjs` 10 例，全套 **144/144**。
+
+### P2-46 宿主取消额度轮询 → 5s 负缓存被「已取消」污染
+- `usage()` 的 catch 无 abort 分支：宿主关卡片/切页触发 abort → `usageError("已取消")` 被 `rememberFail` 钉进 5s 负缓存，
+  期间**正常**调用直接命中这份错误，零上游请求。`models` 的 P3-33 早已修，`usage` 是漏掉的孪生。
+- 实测：旧 `{r1.error:"已取消", r2.error:"已取消", calls:1}` → 新 `{r1.error:"已取消", r2.windows[0].limit:100, calls:2}`。
+- 修复：内外两层 catch 都先判 `callSignal?.aborted || isAbort(e)`，有 stale 用 stale，否则返回 `signIn:"kept"` 且**不写负缓存**。
+
+### P2-47 合并模型表把 live 条目嵌套对象按引用外泄 → 宿主就地写污染进程级缓存
+- `mergeModelTables` 有 base 分支只深拷 `limit`，`capabilities/modalities/cost` 仍是缓存内同一引用（P3-34 的 copyEntry 纪律只覆盖了静态表与无 base 分支）。
+- 实测：改一次返回表 → 旧 `{cap:false, mod:["text","image","audio"], cost:99}` 且缓存命中条目 `toolcall:false` 被持久污染；
+  新 `{cap:true, mod:["text","image"], cost:0}`、缓存 `toolcall:true` 完好。
+- 修复：base 分支与旧形态 prevMap 分支都走 `copyEntry()` 整条深拷。
+
+### P2-48 响应体读取不认取消信号：body 挂住时请求永不收敛、连接被占死
+- 第十七轮加了限量与失败上报，但 `readBodyLimited` 只 `await reader.read()`：响应头已到、body 挂住时，
+  外部 abort 与 `timeoutMs` 都穿不透读取器；relay 的 10s race 落定后对 **locked** body 调 `cancel()` 必然失败。
+- 实测：旧 `{result:"hung after 150ms", cancelled:false, locked:true}` → 新 `{result:"AbortError", cancelled:true, locked:false}`；
+  仅靠 `timeoutMs:60` 也在 ~60ms 收敛并 cancel。
+- 修复：helper 接 `signal`，`Promise.race([reader.read(), aborted])`，abort 时取消 **reader**（非 locked body）、
+  `finally` 里摘监听 + `releaseLock()`；`getReader()` 抛（body 已锁）返回 `readError` 而非崩；
+  relay 错误体改用 `timeoutSignal(10_000, signal)` 交给同一 helper，删掉对 locked body 的 cancel。
+
+### P3-47 自定义计时 sink 抛错会把成功 body 变成错误流
+- `timing.finish()` 直接调 `sink(...)`：宿主/诊断注入的 sink 抛错 → `tapStream` 的 flush 抛 → 整条响应变错误。
+- 实测：旧 `{result:"sink failed"}`（正文 hello 丢失）→ 新 `{result:"hello"}`；同步抛与返回 rejected Promise 两种都已隔离。
+
+### P3-48 modelEntry 裸 Number() 把坏形状打成 1 token 上下文
+- `Math.max(1, Number(v) || …)`：`context_length:-5` → 1、`true` → 1、`max_output_tokens:[7]` → output 7。
+  宿主据此认为窗口只有 1 token，提前压缩/拒绝长输入。
+- 实测：旧 `{neg:{context:1}, bool:{context:1}, arr:{output:7}}` → 新全部回退 `{context:198000, output:64000}`；
+  合法数字串 `"32000"` 仍正确采纳。
+- 修复：`positiveNum`/`nonNegNum` 只认有限 number 与非空白数字串，按语义过滤（与 P1-1「先定型再转换」同族）。
+
+### P3-49 旧形态 prevMap 缺原型名守卫 → 返回表原型被改写
+- `merged["__proto__"]` 经原型链恒 truthy，旧守卫拦不住；`parseModelList` 与新形态 id 列表都已跳过原型名，唯独这里漏。
+- 实测：旧 `{polluted:true, inherited:true, ownKeys:[]}` → 新 `{polluted:false, inherited:false, keys:[]}`。
+- 修复：跳过 `__proto__/constructor/prototype`，并改用 `hasOwnProperty` 判存在。
+
+### P3-50 usage 注入时钟口径不一致（测试/诊断面）
+- 负缓存用 `opts.now()`，新鲜度却用 `createTtlCache` 内部真实 `Date.now`：注入假时钟推进 60s 后仍命中旧值。
+- 实测：旧 `{hit:1, upstream:1}` → 新 `upstream:2`（按假时钟正确刷新）。
+- 修复：新增 `SHARED.at` 记录上次成功时刻，新鲜度与负缓存共用同一个 `now()`；`resetUsageCache()` 一并清理。
+
+### 未计入缺陷（已核对，避免误报）
+- `apiFetch`/`relay` 对 `"DIRECT"` 大小写的差异：`index.readOptions` 已统一归一成 `"direct"`，
+  生产各调用点（usage/models/verify/import 显式归一，relay 内部处理）均不可达该差异，故不改。
+- `auth.mjs` 全量复核未发现新缺陷。
+
+
 ## 1.4.20（2026-12-12）— 第十七轮自检：响应体读取路径专项
 
 新角度专审「上游响应体怎么读」这一层：`http.apiFetch` 的小请求读取 + `relay.createFetch` 的错误体读取 +

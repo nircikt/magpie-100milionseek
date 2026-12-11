@@ -3,7 +3,7 @@
 // 并发调用走 singleflight，上游失败时退回上次成功的旧值（stale-while-error），
 // 避免把「暂时取不到额度」这种可容忍状态升级成 Magpie UI 的超时错误。
 import { QUOTA_HEADERS, QUOTA_WINDOW_MS, USAGE_TIMEOUT_MS, USAGE_STALE_MS, MODELS_PATH } from "./config.mjs";
-import { apiFetch, errorText, ApiError, numberOrNull, isQuotaExhaustedText } from "./http.mjs";
+import { apiFetch, errorText, ApiError, numberOrNull, isQuotaExhaustedText, isAbort } from "./http.mjs";
 import { apiKeyOf } from "./auth.mjs";
 import { keyFingerprint } from "./cache-key.mjs";
 import { createTtlCache, singleflight } from "./cache.mjs";
@@ -139,10 +139,12 @@ const SHARED = (globalThis[Symbol.for("magpie-100milionseek.usage.v1")] ??= {
   store: createTtlCache({ ttlMs: 24 * 60 * 60_000, staleMs: USAGE_STALE_MS }),
   inflight: new Map(),
   fail: new Map(), // cacheKey -> {at, value}：失败 5s 负缓存（P2-9）
+  at: new Map(), // cacheKey -> 上次成功的时刻（按写入方时钟）：新鲜度判定与注入 now 同口径（P3-50）
 });
 const usageStore = SHARED.store;
 const usageInflight = SHARED.inflight;
 const usageFail = SHARED.fail;
+const usageAt = (SHARED.at ??= new Map());
 const USAGE_FAIL_TTL_MS = 5_000;
 
 export const usageStats = { hit: 0, miss: 0, upstream: 0, coalesced: 0, stale: 0, error: 0 };
@@ -151,6 +153,7 @@ export function resetUsageCache() {
   usageStore.clear();
   usageInflight.clear();
   usageFail.clear();
+  usageAt.clear();
   for (const k of Object.keys(usageStats)) usageStats[k] = 0;
 }
 
@@ -182,8 +185,11 @@ export function createUsage(getAuth, opts = {}) {
     if (!key) return usageError("未登录");
 
     const cacheKey = `${base}|${keyFingerprint(key)}`;
-    const fresh = usageStore.peek(cacheKey);
-    if (fresh && fresh.age < ttl) {
+    // 新鲜度按「上次成功时刻」判，且与负缓存共用同一个 now()：注入假时钟时
+    // 两者必须同口径，否则 TTL 到了仍命中旧值（P3-50，与 key-pool 假时钟同族）。
+    const freshAt = usageAt.get(cacheKey);
+    const fresh = freshAt != null && now() - freshAt < ttl ? usageStore.peek(cacheKey) : null;
+    if (fresh) {
       usageStats.hit += 1;
       return fresh.value;
     }
@@ -208,8 +214,9 @@ export function createUsage(getAuth, opts = {}) {
     try {
       return await singleflight(usageInflight, cacheKey, async () => {
         // 排队期间别人可能已经刷好了
-        const again = usageStore.peek(cacheKey);
-        if (again && again.age < ttl) {
+        const againAt = usageAt.get(cacheKey);
+        const again = againAt != null && now() - againAt < ttl ? usageStore.peek(cacheKey) : null;
+        if (again) {
           usageStats.hit += 1;
           return again.value;
         }
@@ -226,10 +233,22 @@ export function createUsage(getAuth, opts = {}) {
           });
           const value = buildUsage(quotaOf(res));
           usageStore.set(cacheKey, value);
+          usageAt.set(cacheKey, now());
           usageFail.delete(cacheKey);
           usageStats.upstream += 1;
           return value;
         } catch (e) {
+          // 宿主取消（关额度卡片/切页）不是上游故障：写进 5s 负缓存会让下一次
+          // **正常**调用直接命中「已取消」且零上游请求（P2-46，models 的 P3-33 孪生）。
+          if (callSignal?.aborted || isAbort(e)) {
+            const staleOnAbort = usageStore.getStale(cacheKey);
+            if (staleOnAbort) {
+              usageStats.stale += 1;
+              return staleOnAbort;
+            }
+            usageStats.error += 1;
+            return usageError(e, "kept");
+          }
           const quotaLike = isQuotaExhaustedText(`${e?.code ?? ""} ${e?.message ?? ""}`);
           if (e instanceof ApiError && e.status === 429 && quotaLike) {
             // 额度耗尽：used=100% 让宿主排队尾；limit 取上次成功值，缺则省略（P1-2）
@@ -250,6 +269,16 @@ export function createUsage(getAuth, opts = {}) {
         }
       });
     } catch (e) {
+      // singleflight 外层同样不得把宿主取消钉进负缓存（P2-46）
+      if (callSignal?.aborted || isAbort(e)) {
+        const staleOnAbort = usageStore.getStale(cacheKey);
+        if (staleOnAbort) {
+          usageStats.stale += 1;
+          return staleOnAbort;
+        }
+        usageStats.error += 1;
+        return usageError(e, "kept");
+      }
       const stale = usageStore.getStale(cacheKey);
       if (stale) {
         usageStats.stale += 1;

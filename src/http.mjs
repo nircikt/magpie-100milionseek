@@ -192,11 +192,11 @@ export const ERROR_BODY_MAX_BYTES = 256 * 1024;
  * 返回 {text, truncated, readError}——读取失败绝不静默成 ""（P2-40/P2-44）。
  * relay 的错误体读取共用这一份，杜绝两处口径漂移。
  */
-export async function readBodyLimited(response, cap = MAX_BODY_BYTES) {
+export async function readBodyLimited(response, cap = MAX_BODY_BYTES, signal) {
   const declared = Number(response?.headers?.get?.("content-length"));
   if (Number.isFinite(declared) && declared > cap) {
     try {
-      await response.body?.cancel?.();
+      response.body?.cancel?.()?.catch?.(() => {});
     } catch {
       /* ignore */
     }
@@ -209,24 +209,33 @@ export async function readBodyLimited(response, cap = MAX_BODY_BYTES) {
       return { text: "", truncated: false, readError: e };
     }
   }
-  const reader = response.body.getReader();
+  let reader;
+  try { reader = response.body.getReader(); }
+  catch (readError) { return { text: "", truncated: false, readError }; }
   const decoder = new TextDecoder();
   let text = "";
   let bytes = 0;
   let truncated = false;
   let readError = null;
+  // 取消底层 reader 而非 locked body；不等待 cancel Promise，防上游取消回调挂住。
+  const cancel = () => { try { reader.cancel().catch(() => {}); } catch {} };
+  let rejectAbort;
+  const aborted = new Promise((_, reject) => { rejectAbort = reject; });
+  aborted.catch(() => {});
+  const onAbort = () => {
+    rejectAbort(signal?.reason ?? abortError());
+    cancel();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  if (signal?.aborted) onAbort();
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await Promise.race([reader.read(), aborted]);
       if (done) break;
       bytes += value?.byteLength ?? 0;
       if (bytes > cap) {
         truncated = true;
-        try {
-          await reader.cancel();
-        } catch {
-          /* ignore */
-        }
+        cancel();
         break;
       }
       text += decoder.decode(value, { stream: true });
@@ -234,11 +243,10 @@ export async function readBodyLimited(response, cap = MAX_BODY_BYTES) {
     if (!truncated) text += decoder.decode();
   } catch (e) {
     readError = e;
-    try {
-      await reader.cancel();
-    } catch {
-      /* ignore */
-    }
+    cancel();
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    try { reader.releaseLock(); } catch {}
   }
   return { text, truncated, readError };
 }
@@ -262,7 +270,7 @@ export async function apiFetch(url, init = {}) {
     if (isAbort(e) && signal?.aborted) throw abortError();
     throw new ApiError(`请求失败：${errorText(e)}`, { status: 0, cause: e });
   }
-  const { text, truncated, readError } = await readBodyLimited(response);
+  const { text, truncated, readError } = await readBodyLimited(response, MAX_BODY_BYTES, finalSignal);
   const data = parseJson(text);
   if (!response.ok) {
     const err = apiErrorFromResponse(response, data, text);
@@ -275,7 +283,7 @@ export async function apiFetch(url, init = {}) {
   }
   // 200 但 body 断流/截断：绝不能当成功返回空数据（旧版 .catch(()=>"") 的头号灾难，P2-40）
   if (readError) {
-    if (isAbort(readError) && signal?.aborted) throw abortError();
+    if (signal?.aborted) throw abortError();
     throw new ApiError(`上游响应体读取失败：${errorText(readError)}`, { status: 0, cause: readError });
   }
   if (truncated) {
