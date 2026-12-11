@@ -1,4 +1,4 @@
-/**
+﻿/**
  * magpie-100milionseek — 100 Million Seek (100milionseek.top) 的 Magpie provider 插件。
  *
  * 只做一件事：把站的 hms- API Key 变成 magpie 里能登录、能用的模型供应商。
@@ -334,7 +334,7 @@ export const HundredMillionSeekPlugin = async (input = {}, options = {}) => {
         label: opts.keyLabel,
       });
       const verify = context.verify !== false;
-      const proxyOpt = opts.proxy === "direct" ? false : opts.proxy || undefined;
+      const proxyOpt = opts.proxy === "direct" ? false : opts.proxy;
       const results = [];
       const unique = dedupeEntries(entries);
       for (const entry of unique) {

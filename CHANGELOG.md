@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.12（2026-12-12）— 第十一轮自检补漏：import 路径 proxy 退化修复 + 源码级守卫
+
+1.4.11 修了 `usageFor`/`providerHook.models` 两处 `opts.proxy || undefined`，复核时遗漏了第三处 `authHook.import` 的 `proxyOpt`（index.mjs L337）。本轮补上，并加源码级守卫防再漏。101/101 测试绿 + CHECK PASS。
+
+- **import 路径 proxy 空串退化（P3 口径一致性，1.4.11 漏网补修）**：`authHook.import` 里 `const proxyOpt = opts.proxy === "direct" ? false : opts.proxy || undefined;`，空串 proxy 时退化为 undefined，与 fetchFor/usageFor/models 三处已统一口径不一致。改为 `: opts.proxy`，四处 proxy 透传全部对齐。
+- **源码级回归守卫 +1**：断言 index.mjs 源码不再出现 `opts.proxy || undefined`（正则全文件扫描），从机制上杜绝同类遗漏。
+
 ## 1.4.11（2026-12-11）— 第十一轮自检：index.mjs proxy 空串退化修复
 
 新角度逐行复核 index.mjs（插件入口 439 行）、usage.mjs（额度查询 232 行）、limit.mjs（并发闸 190 行），101/101 测试绿 + CHECK PASS。

@@ -372,6 +372,12 @@ test("index proxy 空串不退化：opts.proxy='' 时 usage/models 收到的 pro
   const directProxy = opts.proxy === "direct" ? false : opts.proxy;
   assert.equal(directProxy, "", "空串 proxy 应原样透传，不退化为 undefined/false");
   assert.notEqual(directProxy, undefined, "空串 !== undefined");
+  // 源码级守卫：index.mjs 里任何 proxy 透传都不得再出现「|| undefined」退化（1.4.11 漏了 import 路径，1.4.12 补）
+  const src = await import("node:fs").then((fs) => fs.readFileSync(new URL("../index.mjs", import.meta.url), "utf8"));
+  assert.ok(
+    !/opts\.proxy\s*\|\|\s*undefined/.test(src),
+    "index.mjs 不得再出现 opts.proxy || undefined（import 路径曾漏改，1.4.12 补）"
+  );
 });
 
 test("dropTools：转发层裁掉命中的工具（精确名/前缀*/双形态），其余请求体不动", async () => {
