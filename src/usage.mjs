@@ -3,7 +3,7 @@
 // 并发调用走 singleflight，上游失败时退回上次成功的旧值（stale-while-error），
 // 避免把「暂时取不到额度」这种可容忍状态升级成 Magpie UI 的超时错误。
 import { QUOTA_HEADERS, QUOTA_WINDOW_MS, USAGE_TIMEOUT_MS, USAGE_STALE_MS, MODELS_PATH } from "./config.mjs";
-import { apiFetch, errorText, ApiError, numberOrNull } from "./http.mjs";
+import { apiFetch, errorText, ApiError, numberOrNull, isQuotaExhaustedText } from "./http.mjs";
 import { apiKeyOf } from "./auth.mjs";
 import { keyFingerprint } from "./cache-key.mjs";
 import { createTtlCache, singleflight } from "./cache.mjs";
@@ -12,6 +12,12 @@ import { createTtlCache, singleflight } from "./cache.mjs";
 // Number(null/""/false/[])=0 会骗过 isFinite，把「没报的额度」伪造成 0（P1-1）。
 // 与 auth.quotaNum 共用同一守卫（http.numberOrNull），杜绝两份实现口径漂移。
 const num = numberOrNull;
+
+/** 下次 UTC 零点（站点额度按 UTC 日重置）——耗尽/缺 reset 时的兜底重置时刻。 */
+function nextUtcMidnight(nowMs) {
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+}
 
 function readQuota(headers) {
   if (!headers || typeof headers.get !== "function") return null;
@@ -38,8 +44,7 @@ export function buildUsage(quota) {
   const limit = quota.limit ?? (quota.used != null && quota.remaining != null ? quota.used + quota.remaining : null);
   const amount = quota.used ?? (limit != null && quota.remaining != null ? limit - quota.remaining : null);
   const remaining = quota.remaining ?? (limit != null && amount != null ? limit - amount : null);
-  const resetsAt = quota.resetsAt ?? Date.now() + QUOTA_WINDOW_MS;
-  const span = Math.max(0, resetsAt - Date.now()) || QUOTA_WINDOW_MS;
+  const resetsAt = quota.resetsAt ?? nextUtcMidnight(Date.now());
   // Magpie 规定 used 是百分比(0-100)，amount/limit 才是按数量计时。
   // 上游 x-quota-used 是绝对 token 数：塞进 used 会被当百分比 → UI 显示「剩余 0%」。
   // 百分比与绝对量都给，宿主自己按 amount/limit 算用量，display 直接显示剩余。
@@ -183,14 +188,12 @@ export function createUsage(getAuth, opts = {}) {
           usageStats.upstream += 1;
           return value;
         } catch (e) {
-          const quotaLike = /daily|quota|token|exceeded|limit_reached/i.test(
-            `${e?.code ?? ""} ${e?.message ?? ""}`,
-          );
+          const quotaLike = isQuotaExhaustedText(`${e?.code ?? ""} ${e?.message ?? ""}`);
           if (e instanceof ApiError && e.status === 429 && quotaLike) {
             // 额度耗尽：used=100% 让宿主排队尾；limit 取上次成功值，缺则省略（P1-2）
             const lastGood = usageStore.getStale(cacheKey);
             const lastLimit = lastGood?.windows?.[0]?.limit;
-            const value = exhaustedUsage(lastLimit, now() + QUOTA_WINDOW_MS);
+            const value = exhaustedUsage(lastLimit, nextUtcMidnight(now()));
             usageStats.upstream += 1;
             return rememberFail(value); // 短 TTL，不当成功钉 5 分钟
           }

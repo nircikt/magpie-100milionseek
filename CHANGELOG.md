@@ -1,6 +1,17 @@
 # Changelog
 
-## 1.4.3（2026-12-11）— 第三轮自检：看门狗回归修复
+## 1.4.4（2026-12-11���— 第四轮自检：请求构造 + 弃读放槽 + 额度口径统一
+
+新角度逐行复核请求构造路径与宿主接线，95/95 测试绿 + CHECK PASS。
+
+- **流式 body 缺 duplex（P2）**：Request input 的 body 是一次性流，`{...init}` 不会带上 Request 的 `duplex`，undici/Bun 发流必抛 TypeError「duplex option is required」。按 body 形态补 `duplex:"half"`（Request input 与 init 直传流都补；字符串 body 不补）。
+- **弃读槽位永久泄漏（P2）**：`idleGuard`/`releaseOnEnd` 都是 pull 式——宿主丢掉 Response 既不读也不取消时，槽位永远不放（并发闸容量永久损失）。看门狗超时新增 `onIdle` 回调主动放槽（release 幂等）；`releaseOnEnd` 新增 `maxHoldMs` 兜底安全闸（createFetch 传 CHAT_TIMEOUT_MS），非 SSE 弃读 / 看门狗关闭时占槽也不超过请求自身超时预算。
+- **usage 额度口径与 relay 漂移（P1-4 孪生）**：usage 的 `quotaLike` 仍是收紧前的宽正则（`exceeded|limit_reached`），`/models` 上「Rate limit exceeded」429 被误判日额度耗尽（used:100% 排队尾）。抽 `http.isQuotaExhaustedText` 单一守卫，relay 与 usage 共用（先排除 rate/rpm/waf/session/throttl/频率，再认额度措辞）。
+- **重置时刻归一**：`exhaustedUsage`/`buildUsage` 缺 reset 时的兜底从 `now+24h` 改为**次日 UTC 零点**（站点按 UTC 日重置）；删 buildUsage 里未使用的 `span` 死变量。
+- idleGuard 对 null body（204/HEAD）加守卫。
+- 回归测试 +6：duplex 三态、弃读 SSE 放槽、releaseOnEnd maxHoldMs、usage 限流不误判、isQuotaExhaustedText 分档、resetsAt UTC 零点。
+
+## 1.4.3���2026-12-11）— 第三轮自检：看门狗回归修复
 
 复查 1.4.2 新代码引入的回归，89/89 测试绿 + CHECK PASS。
 

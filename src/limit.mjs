@@ -124,12 +124,15 @@ export function createGate(maxInflight) {
 /**
  * 把 release 挂到响应流结束（读完 / 出错 / 被取消）——
  * 流式响应会占着槽位直到最后一个 chunk，这才是上游真正的在途时长。
+ * maxHoldMs>0：兜底安全闸——宿主若丢掉 Response 既不读也不取消（弃读），
+ * pull/cancel 永不触发，槽位会永久泄漏；到点强制 finish() 并取消上游 reader。
  * @template T
  * @param {T} body ReadableStream（或 null）
  * @param {() => void} release
+ * @param {number} [maxHoldMs=0] 占槽上限（0=不设兜底）
  * @returns {T|ReadableStream}
  */
-export function releaseOnEnd(body, release) {
+export function releaseOnEnd(body, release, maxHoldMs = 0) {
   if (!body || typeof body.getReader !== "function") {
     // 没有 body（204 / HEAD / 已被消费）：立刻释放，绝不让槽位泄漏
     try {
@@ -141,15 +144,29 @@ export function releaseOnEnd(body, release) {
   }
   const reader = body.getReader();
   let done = false;
+  let holdTimer = null;
   const finish = () => {
     if (done) return;
     done = true;
+    if (holdTimer) clearTimeout(holdTimer);
     try {
       release();
     } catch {
       /* ignore */
     }
   };
+  if (maxHoldMs > 0) {
+    holdTimer = setTimeout(() => {
+      // 弃读兜底：到点还没读完 → 释放槽位并取消上游（幂等；正常读完会先 clearTimeout）
+      finish();
+      try {
+        reader.cancel("slot hold timeout");
+      } catch {
+        /* ignore */
+      }
+    }, maxHoldMs);
+    holdTimer?.unref?.();
+  }
   return new ReadableStream({
     async pull(controller) {
       try {

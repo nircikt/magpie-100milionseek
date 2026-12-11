@@ -6,10 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { _internal } from "../index.mjs";
 import { quotaFromHeaders } from "../src/auth.mjs";
-import { exhaustedUsage, createUsage } from "../src/usage.mjs";
+import { exhaustedUsage, createUsage, resetUsageCache } from "../src/usage.mjs";
 import { createKeyHealth } from "../src/key-health.mjs";
 import { markFellBack, staticModelTable } from "../src/models.mjs";
 import { parseCredentialBlob } from "../src/bulk-import.mjs";
+import { createGate, releaseOnEnd } from "../src/limit.mjs";
+import { isQuotaExhaustedText } from "../src/http.mjs";
 
 const KEY = "hms-aaa111bbb222";
 const authBody = (k = KEY) => ({ key: k });
@@ -408,4 +410,83 @@ test("陷阱#95 createFetch：maxInflight/queueMaxWaitMs 空串不静默关闸",
   });
   const res = await fetchFn(chatUrl, { method: "POST", body: "{}" });
   assert.equal(res.status, 200, "空串回退默认闸，请求正常");
+});
+
+// ---- 第四轮（1.4.4）回归 ----
+
+test("R13 流式 body 转发补 duplex:half（Request input 与 init 直传都补）", async () => {
+  const mkStream = () => new ReadableStream({ start(c) { c.enqueue(enc.encode("{}")); c.close(); } });
+  let seenInit = null;
+  const fetchFn = _internal.createFetch(() => authBody(), {
+    fetchImpl: async (url, init) => { seenInit = init; return jsonRes(200, { choices: [] }); },
+  });
+  // Request input：duplex 在 Request 上，不会随 {...init} 带过来
+  await fetchFn(new Request(chatUrl, { method: "POST", body: mkStream(), duplex: "half" }));
+  assert.equal(seenInit.duplex, "half", "Request 流式 body 必须补 duplex");
+  // init 直传流式 body 但漏了 duplex
+  await fetchFn(chatUrl, { method: "POST", body: mkStream() });
+  assert.equal(seenInit.duplex, "half", "init 流式 body 漏 duplex 也补");
+  // 字符串 body 不需要 duplex
+  await fetchFn(chatUrl, { method: "POST", body: "{}" });
+  assert.equal(seenInit.duplex, undefined, "字符串 body 不补 duplex");
+});
+
+test("P2-10c 宿主弃读 SSE：看门狗 onIdle 主动放槽（不永久泄漏）", async () => {
+  const gate = createGate(1);
+  const hanging = new ReadableStream({ start() {}, pull() { return new Promise(() => {}); } });
+  const fetchFn = _internal.createFetch(() => authBody(), {
+    gate,
+    streamIdleMs: 60,
+    fetchImpl: async () => sseRes(hanging),
+  });
+  const res = await fetchFn(chatUrl, { method: "POST", body: "{}" });
+  assert.equal(res.status, 200);
+  assert.equal(gate.stats.active, 1, "拿到响应即占槽");
+  // 故意不读不取消 res.body（模拟宿主丢掉 Response）
+  await new Promise((r) => setTimeout(r, 160));
+  assert.equal(gate.stats.active, 0, "弃读后看门狗 onIdle 必须放槽");
+});
+
+test("P2-10d releaseOnEnd maxHoldMs：非 SSE 弃读到点强制放槽", async () => {
+  let released = false;
+  const hanging = new ReadableStream({ start() {}, pull() { return new Promise(() => {}); } });
+  releaseOnEnd(hanging, () => { released = true; }, 60);
+  assert.equal(released, false, "未到点不放");
+  await new Promise((r) => setTimeout(r, 160));
+  assert.equal(released, true, "maxHoldMs 到点强制放槽");
+});
+
+test("P1-4b usage 429 限流文案不再误判日额度耗尽（与 relay 同口径���", async () => {
+  resetUsageCache();
+  const usage = createUsage(() => authBody(), {
+    fetchImpl: async () => jsonRes(429, { error: { message: "Rate limit exceeded", code: "rpm_limit_reached" } }),
+    now: () => 1000000,
+  });
+  const u = await usage();
+  // 限流 → 走 error/stale 路径，绝不是 used:100 的耗尽窗口
+  assert.notEqual(u.windows?.[0]?.used, 100, "Rate limit 不得当日额度耗尽");
+  assert.equal(u.windows.length, 0, "无旧值时是 error 空窗口");
+});
+
+test("P1-4c isQuotaExhaustedText：限流措辞排除，额度措辞命中", () => {
+  assert.equal(isQuotaExhaustedText("Rate limit exceeded"), false);
+  assert.equal(isQuotaExhaustedText("rpm_limit_reached"), false);
+  assert.equal(isQuotaExhaustedText("session_limit_reached"), false);
+  assert.equal(isQuotaExhaustedText("WAF blocked"), false);
+  assert.equal(isQuotaExhaustedText("请求过快"), false);
+  assert.equal(isQuotaExhaustedText("daily quota exceeded"), true);
+  assert.equal(isQuotaExhaustedText("账号每日额度已耗尽（余额不足）"), true);
+  assert.equal(isQuotaExhaustedText("free models limit_reached"), true);
+});
+
+test("P1-2b 额度耗尽 resetsAt 归一到次日 UTC 零点（不是 now+24h）", async () => {
+  resetUsageCache();
+  const fixed = Date.UTC(2026, 11, 11, 10, 30, 0); // 2026-12-11 10:30 UTC
+  const usage = createUsage(() => authBody(), {
+    fetchImpl: async () => jsonRes(429, { error: { message: "daily quota exceeded", code: "daily_quota_exceeded" } }),
+    now: () => fixed,
+  });
+  const u = await usage();
+  const expectMidnight = Date.UTC(2026, 11, 12, 0, 0, 0);
+  assert.equal(u.windows[0].resetsAt, expectMidnight, "重置时刻=次日 UTC 零点");
 });

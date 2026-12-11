@@ -37,6 +37,19 @@ export function numberOrNull(value) {
   return null;
 }
 
+/**
+ * 429 文案分档：是不是「每日额度耗尽」。relay 与 usage 共用这一份，杜绝口径漂移（P1-4）。
+ * 先排除限流措辞（rate/rpm/waf/too many/session/throttl/频率/请求过快）——这类即便含
+ * exceeded/limit_reached 也只是分钟级限流，绝不能当成日额度耗尽把健康号锁到次日零点。
+ */
+export function isQuotaExhaustedText(text) {
+  const txt = String(text ?? "");
+  const rateLike = /rate|rpm|waf|too many|session|throttl|频率|请求过快/i.test(txt);
+  return (
+    !rateLike && /daily|quota|token|exceeded|limit_reached|free[-_ ]?models|额度|余额/i.test(txt)
+  );
+}
+
 export function parseJson(text) {
   if (typeof text !== "string" || !text) return null;
   try {

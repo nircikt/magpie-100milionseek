@@ -37,6 +37,7 @@ import {
   redact,
   errorText,
   timeoutSignal,
+  isQuotaExhaustedText,
 } from "./http.mjs";
 import { createTiming, tapStream } from "./timing.mjs";
 import { getUpstreamDispatcher, ensureUpstreamDispatcher } from "./pool.mjs";
@@ -293,10 +294,11 @@ function sleepMs(ms, signal) {
  * 只有真实 `data:` 帧续期；keepalive 注释帧（`: ping`）不续期。
  * 超时后以 504 语义 error 掉输出流（宿主能看到失败，不是静默截断）。
  */
-function idleGuard(body, idleMs) {
+function idleGuard(body, idleMs, onIdle) {
   if (!body || typeof body.getReader !== "function" || !(idleMs > 0)) return body;
   const decoder = new TextDecoder();
   let reader = null;
+  let ctrl = null;
   let timer = null;
   let timedOut = false;
   // 行缓冲：data: 帧可能被 TCP 拆到两个 chunk（「…da」+「ta:…」），逐 chunk 正则会漏判
@@ -314,6 +316,11 @@ function idleGuard(body, idleMs) {
     pending = pending.slice(cut + 1);
     if (/(^|\n)data:/.test(complete)) arm();
   };
+  const idleError = () =>
+    Object.assign(new Error("上游流空闲超时（已掐断并释放槽位）"), {
+      status: 504,
+      code: "stream_idle_timeout",
+    });
   const arm = () => {
     clearTimeout(timer);
     timer = setTimeout(() => {
@@ -323,11 +330,25 @@ function idleGuard(body, idleMs) {
       } catch {
         /* ignore */
       }
+      // 直接 error 输出流：即使下游没在 pull（宿主弃读），挂着的那次 read 也立刻拿到错误。
+      try {
+        ctrl?.error(idleError());
+      } catch {
+        /* ignore */
+      }
+      // 弃读兜底：下游可能永远不 pull/cancel（宿主丢掉 Response），releaseOnEnd 收不到通知
+      // → 槽位永久泄漏。主动回调释放（release 幂等，与 error 路径双释放安全）。
+      try {
+        onIdle?.();
+      } catch {
+        /* ignore */
+      }
     }, idleMs);
     timer?.unref?.();
   };
   return new ReadableStream({
-    start() {
+    start(controller) {
+      ctrl = controller;
       reader = body.getReader();
       arm();
     },
@@ -337,12 +358,7 @@ function idleGuard(body, idleMs) {
         if (step.done) {
           clearTimeout(timer);
           if (timedOut) {
-            controller.error(
-              Object.assign(new Error("上游流空闲超时（已掐断并释放槽位）"), {
-                status: 504,
-                code: "stream_idle_timeout",
-              })
-            );
+            controller.error(idleError());
           } else {
             controller.close();
           }
@@ -526,6 +542,18 @@ export function createFetch(getAuth, opts = {}) {
       reqInit.body = body;
       headers.delete("content-length"); // 裁过工具还留着旧长度 → 上游会挂住/400
     }
+    // 流式 body（Request input 的 body 是一次性流）：undici/Bun 发流必须 duplex:"half"，
+    // 否则 TypeError「duplex option is required when sending a body」。Request 上的 duplex
+    // 不会随 {...init} 带过来，这里按 body 形态补。
+    const effectiveBody = reqInit.body ?? init?.body;
+    if (
+      effectiveBody &&
+      typeof effectiveBody === "object" &&
+      typeof effectiveBody.getReader === "function" &&
+      !reqInit.duplex
+    ) {
+      reqInit.duplex = "half";
+    }
     // 同步拿共享连接池；第一次拿不到就异步补一次（本次仍走运行时默认池）
     let dispatcher = opts.dispatcher ?? getUpstreamDispatcher();
     if (!dispatcher) dispatcher = await ensureUpstreamDispatcher();
@@ -668,9 +696,7 @@ export function createFetch(getAuth, opts = {}) {
           // 收紧：RPM/WAF/并发类（rate/rpm/waf/too many/session/throttl）即便含 exceeded
           // 也归 rate（分钟级），绝不锁到次日零点（P1-4，1.4.0 修复补全）。
           const txt = `${err.code} ${err.message}`;
-          const rateLike = /rate|rpm|waf|too many|session|throttl|频率|请求过快/i.test(txt);
-          const quotaLike =
-            !rateLike && /daily|quota|token|exceeded|limit_reached|free[-_ ]?models|额度|余额/i.test(txt);
+          const quotaLike = isQuotaExhaustedText(txt);
           if (quotaLike) {
             noteFailure(currentKey, "quota", {
               resetAt: parsed?.error?.reset_at ?? parsed?.reset_at,
@@ -743,13 +769,15 @@ export function createFetch(getAuth, opts = {}) {
     // 槽位不在这里释放：挂到响应流结束（读空 / 出错 / 被取消）才算上游真的做完
     const slotToRelease = releaseSlot;
     releaseSlot = null;
-    // SSE 挂死兜底：空闲看门狗掐断后，releaseOnEnd 在 error 路径释放槽位（P2-10）
+    // SSE 挂死兜底：空闲看门狗掐断后，releaseOnEnd 在 error 路径释放槽位（P2-10）；
+    // onIdle 回调再兜一层「宿主弃读」——下游永不 pull/cancel 时也能放槽（release 幂等）。
     let baseBody = res.body;
-    if (streamIdleMs > 0 && /text\/event-stream/i.test(res.headers.get("content-type") || "")) {
-      baseBody = idleGuard(baseBody, streamIdleMs);
+    if (baseBody && streamIdleMs > 0 && /text\/event-stream/i.test(res.headers.get("content-type") || "")) {
+      baseBody = idleGuard(baseBody, streamIdleMs, slotToRelease ? () => slotToRelease() : undefined);
     }
     const tapped = timing ? tapStream(baseBody, timing) : baseBody;
-    const outBody = slotToRelease ? releaseOnEnd(tapped, slotToRelease) : tapped;
+    // maxHoldMs 兜底：非 SSE 弃读 / 看门狗关闭时，占槽也不超过请求自身的超时预算
+    const outBody = slotToRelease ? releaseOnEnd(tapped, slotToRelease, CHAT_TIMEOUT_MS) : tapped;
     const out = new Response(outBody, { status: res.status, statusText: res.statusText, headers: outHeaders });
     // 只打点不等待：body 还没消费完，finish 由 tapStream 在流结束时输出总耗时
     return out;
