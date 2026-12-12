@@ -157,7 +157,7 @@ node scripts/bench-keys.mjs --n 24 --inflight 0   # 等价 1.3.4（无闸）
 | `429 session_limit_reached` | 该账号并发槽位满（5/账号） | **先换号**（另一把 Key 有独立的 5 个槽位，立即重发）→ 没号可换才在同账号退避（`sessionRetry`，2s→4s + jitter） |
 | `429 daily_quota_exceeded` 等额度类 | 当日额度用完 | 直接换另一把 Key 重发（`keyFailover`，默认开，最多换 2 把） |
 | `429` 其它（WAF / HTML / 无 code / RPM） | 说不清是哪一种 | 记 **60s** 冷却（`rate`），换号重发。**绝不当成额度耗尽**——1.3.x 会把它记成「冷却到次日 UTC 0 点」，一把当天还有额度的健康号就这样被判死了，池子越用越小，最后全败被宿主置 off |
-| `503 upstream_busy / upstream_saturated` | **站点过载**（饱和时回得很快：0.6~8s） | 短退避重试（`busyRetry`，默认 3 次，2s→4s→8s）→ 仍失败换 Key → 全败才透出 503（retry-after 原样透传）。**不写进单账号健康账本**（过载是全站属性，写进去会让 18 把 Key 全变「冷却中」） |
+| `503 upstream_busy / upstream_saturated` | **站点过载**（饱和时回得很快：0.6~8s） | **先换 Key 重发**（1.4.23 / P2-63：池里有好号就零等待接管，不再先睡 2/4/8s 白等）→ 没号可换才短退避重试（`busyRetry`，默认 3 次，2s→4s→8s）→ 全败才透出 503（retry-after 原样透传）。**不写进单账号健康账本**（过载是全站属性，写进去会让 18 把 Key 全变「冷却中」） |
 | `401` | 这把 Key 被吊销 | 记账（6h 冷却）+ **用池子里另一把 Key 把这次请求救回来**（1.4.0 起；1.3.x 直接把 401 甩给宿主） |
 | `524`（Cloudflare） | 源站超时（长生成请求） | **不重试**：重发=双倍计费+双倍时长，直接透传 |
 | 超时 / 连接断 | 上游没答 | 翻成 **504 + retry-after: 5**（1.3.x 是 500，会让宿主以为供应商坏了） |
@@ -375,14 +375,17 @@ node --experimental-vm-modules --test tests/*.test.mjs
 
 CLI 回归使用 Node 的 `vm.SourceTextModule` 执行真实源码并隔离文件系统，需带 `--experimental-vm-modules`；完整测试套件请用上述 Node 命令。
 
-**114 个用例**：`tests/plugin.test.mjs` 覆盖导出形态、config 装配、智能识别/去重/截断、脱敏、登录态结构、
+**174 个用例**（1.4.23 实测 `node --experimental-vm-modules --test tests/*.test.mjs` 全绿）：
+`tests/plugin.test.mjs` 覆盖导出形态、config 装配、智能识别/去重/截断、脱敏、登录态结构、
 转发分档（401/429/503/成功透传）、配额窗口、模型表合并与 judge 过滤、上游元数据映射、429 并发重试、
 429 插件内换 Key、503 重试与换 Key、账号健康账本（冷却排序/持久化/到期失效/不同 kind 时长/成功清除/
 不落明文）、doctor 自检脚本、options 收口；`tests/limits.test.mjs`（1.4.0 新增）覆盖**并发闸**
 （峰值不超上限、槽位挂到流结束才释放、排队取消不占槽、重复 release 不打负数、排队超时放行超发、
 放行后不漏唤醒）、未知 429 记 `rate` 而不按日冷却、额度类 429 仍按 `reset_at`、401 换号救回、
 503 不写单账号账本、超时翻 504、judge 缺 endpoint 字段的硬过滤、账本外部删除 3s 生效、
-新 options（含 `queueMaxWaitMs`）收口。
+新 options（含 `queueMaxWaitMs`）收口；`tests/audit-fixes.test.mjs` / `tests/round18.test.mjs` /
+`tests/round19.test.mjs` / `tests/cli.test.mjs` / `tests/doctor.test.mjs` / `tests/http.test.mjs`
+覆盖历轮审计回归（含 P2-63：503 忙号先换号、无号可换才退避）。
 
 真机压测脚本（会真的打站点，注意额度）：
 

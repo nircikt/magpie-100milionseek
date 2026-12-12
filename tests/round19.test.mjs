@@ -364,3 +364,49 @@ test('P2-60 apiFetch opens a CONNECT tunnel for https through the proxy', async 
     assert.equal(connects, 1, 'https must go through a CONNECT tunnel, never direct');
   } finally { proxy.close(); }
 });
+
+// ---- P2-63: a busy account must not cost the user a backoff sleep while spares idle
+const busyRes = () => new Response(JSON.stringify({ error: { message: 'upstream busy', code: 'upstream_busy' } }),
+  { status: 503, headers: { 'content-type': 'application/json' } });
+const okRes = () => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }),
+  { status: 200, headers: { 'content-type': 'application/json' } });
+
+test('P2-63 busy 503 fails over before any backoff sleep', async () => {
+  const A = 'hms-' + 'busyaccountA';
+  const B = 'hms-' + 'healthyaccountB';
+  const stamps = [];
+  const f = createFetch(() => ({ key: A }), {
+    sessionRetry: 0, busyRetry: 3, busyRetryBaseMs: 2000,
+    fallbackKeys: () => [A, B],
+    fetchImpl: async (_u, init) => {
+      const auth = String(init.headers?.get?.('authorization') ?? '');
+      stamps.push({ at: Date.now(), key: auth.includes(B) ? 'B' : 'A' });
+      return auth.includes(B) ? okRes() : busyRes();
+    },
+  });
+  const r = await f(CHAT, post);
+  await r.text();
+  assert.equal(r.status, 200);
+  assert.deepEqual(stamps.map((s) => s.key), ['A', 'B']);
+  const gap = stamps[1].at - stamps[0].at;
+  assert.ok(gap < 800, `switched after ${gap}ms; must not sleep the 2s backoff first`);
+});
+
+test('P2-63 busy 503 with no spare account still backs off', async () => {
+  const A = 'hms-' + 'lonelybusyA';
+  const stamps = [];
+  const f = createFetch(() => ({ key: A }), {
+    sessionRetry: 0, busyRetry: 1, busyRetryBaseMs: 300,
+    fallbackKeys: () => [A],
+    fetchImpl: async () => {
+      stamps.push(Date.now());
+      return stamps.length >= 2 ? okRes() : busyRes();
+    },
+  });
+  const r = await f(CHAT, post);
+  await r.text();
+  assert.equal(r.status, 200);
+  assert.equal(stamps.length, 2);
+  const gap = stamps[1] - stamps[0];
+  assert.ok(gap >= 240, `expected the 300ms backoff, got ${gap}ms`);
+});

@@ -717,7 +717,16 @@ export function createFetch(getAuth, opts = {}) {
           }
         }
       } else if (err.status === 503 && isUpstreamBusy(err) && !externalSignal?.aborted) {
-        // 饱和时 503 回得很快（实测 0.6~8s）：短退避 + 多次尝试，比一次就透出划算
+        // 过载是**全站**属性，不写进单账号账本 —— 否则 18 把 Key 会被逐个记冷却，
+        // usage 卡片稳定显示「池 0/18 可用」，而账号其实全是好的。
+        // ① 池里还有没试过的好号就立刻换号：503 秒回（实测 0.4~8s），换号几乎零成本，
+        //    而在同一个忙号上先睡 2/4/8s 是纯白等（最多 14s），用户全程盯着空屏（P2-63）。
+        //    与 429 并发槽位满分支同口径（那里早就先换号），次数由 keyFailoverMax 封顶。
+        if (failoverKey()) {
+          dropSlot();
+          continue;
+        }
+        // ② 没号可换才退避：短退避 + 多次尝试，比一次就透出划算。
         if (canRetryBusy && busyAttempt < busyRetryMax) {
           const base = busyRetryBaseMs * 2 ** busyAttempt;
           busyAttempt += 1;
@@ -727,12 +736,6 @@ export function createFetch(getAuth, opts = {}) {
           } catch {
             if (externalSignal?.aborted) throw abortError();
           }
-          continue;
-        }
-        // 过载是**全站**属性，不写进单账号账本 —— 否则 18 把 Key 会被逐个记冷却，
-        // usage 卡片稳定显示「池 0/18 可用」，而账号其实全是好的。
-        if (failoverKey()) {
-          dropSlot();
           continue;
         }
       }

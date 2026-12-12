@@ -698,7 +698,7 @@ test("429 换 Key：keyFailover:false / 不可重放 body 时都不换号", asyn
   assert.equal(calls, 2, "流式 body 不换号");
 });
 
-test("503 upstream_busy（站点过载）：先退避重试，仍失败换 Key，宿主拿到 200", async () => {
+test("503 upstream_busy（站点过载）：先换号，换到的号仍忙才回到本号退避，宿主拿到 200", async () => {
   const { createFetch } = _internal;
   const seen = [];
   const fakeFetch = async (url, init = {}) => {
@@ -715,7 +715,7 @@ test("503 upstream_busy（站点过载）：先退避重试，仍失败换 Key�
       headers: { "content-type": "application/json" },
     });
   };
-  // busyRetryBaseMs 收小让测试跑得快；busyRetry=1 → A 退避重试 1 次仍 503 → 换 B
+  // P2-63 顺序：A 忙 → 立刻换 B（不先睡）；B 也忙（无号可换）→ 才退避重试 → 200
   const fetchFn = createFetch(() => authBody(KEY_A), {
     fetchImpl: fakeFetch,
     fallbackKeys: () => [KEY_B],
@@ -724,8 +724,12 @@ test("503 upstream_busy（站点过载）：先退避重试，仍失败换 Key�
     sessionRetry: 1,
   });
   const res = await fetchFn("https://100milionseek.top/v1/chat/completions", { method: "POST", body: "{}" });
-  assert.equal(res.status, 200, "退避 1 次 + 换号后应成功");
-  assert.deepEqual(seen, [KEY_A.slice(-8), KEY_A.slice(-8), KEY_B.slice(-8)], "A 重试 1 次仍 503 → 换 B");
+  assert.equal(res.status, 200, "换号 + 退避重试后应成功");
+  assert.deepEqual(
+    seen,
+    [KEY_A.slice(-8), KEY_B.slice(-8), KEY_B.slice(-8)],
+    "A 忙先换 B，B 也忙才退避，退避后仍是 B",
+  );
 });
 
 test("503 upstream_busy：换号两次仍忙 → 503 透出（带 retry-after）", async () => {
